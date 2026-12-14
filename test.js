@@ -37,18 +37,18 @@ assert.strictEqual(blockedCross.ok, false, 'Different groups must not communicat
 
 // 5. Same-group communication succeeds without /btw and includes autonomous reply hint
 pBack.status = 'Waiting';
-pBack.wasAgy = true;
+pBack.agent = 'agy';
 const allowed = sendGroupMessage({ fromId: pFront.id, toTarget: 'back', text: 'Necesito endpoint /users' });
 assert.strictEqual(allowed.ok, true, 'Same group panes must communicate');
 assert.strictEqual(allowed.to, 'back');
-assert.ok(!allowed.formatted.startsWith('/btw'), 'agy panes must NOT receive /btw prefix');
-assert.ok(allowed.formatted.startsWith('[DECK de front (Grupo A)]: '), 'agy panes must receive direct DECK prompt');
-assert.ok(allowed.formatted.includes('send "front"') && allowed.formatted.includes('--reply'), 'agy panes must receive autonomous reply instruction');
+assert.ok(!allowed.formatted.startsWith('/btw'), 'agent panes must NOT receive /btw prefix');
+assert.ok(allowed.formatted.startsWith('[DECK from front (Group A)]: '), 'agent panes must receive direct DECK prompt');
+assert.ok(allowed.formatted.includes('send "front"') && allowed.formatted.includes('--reply'), 'agent panes must receive autonomous reply instruction');
 assert.ok(commLog.some(e => e.from === 'front' && e.to === 'back'), 'commLog must record peer messages');
 
 // 5a. Reply messages omit the reply hint to avoid infinite ping-pong
 pFront.status = 'Waiting';
-pFront.wasAgy = true;
+pFront.agent = 'agy';
 const replyMsg = sendGroupMessage({ fromId: pBack.id, toTarget: 'front', text: 'Listo, endpoint creado', reply: true });
 assert.strictEqual(replyMsg.ok, true);
 assert.ok(!replyMsg.formatted.includes('--reply'), 'Reply messages must not ask for another reply');
@@ -63,18 +63,62 @@ assert.strictEqual(swapped, true);
 const idsAfterSwap = Array.from(panes.keys());
 assert.ok(idsAfterSwap.indexOf(pBack.id) < idsAfterSwap.indexOf(pFront.id), 'swapPanes must reorder panes');
 
-// 6. Restore preserves conversationId per pane without duplicating --continue
+// 5d. devin panes are treated as agent panes for messaging (direct DECK prompt + reply hint)
+const pDev = createPane({ role: 'devin peer', group: 'A', agent: 'devin' });
+assert.strictEqual(pDev.agent, 'devin');
+pDev.status = 'Waiting';
+const devMsg = sendGroupMessage({ fromId: pFront.id, toTarget: 'devin peer', text: 'hola devin' });
+assert.strictEqual(devMsg.ok, true);
+assert.ok(devMsg.formatted.startsWith('[DECK from front (Group A)]: '), 'devin panes must receive direct DECK prompt');
+assert.ok(devMsg.formatted.includes('--reply'), 'devin panes must receive autonomous reply instruction');
+
+// 6. Restore preserves sessionId per pane without duplicating --continue (new schema)
 const restoredCount = restorePreviousSession({
   panes: [
-    { role: 'A1', cwd: process.cwd(), group: 'A', wasAgy: true, conversationId: 'conv-111' },
-    { role: 'A2', cwd: process.cwd(), group: 'A', wasAgy: true, conversationId: 'conv-222', remoteControl: true }
+    { role: 'A1', cwd: process.cwd(), group: 'A', agent: 'agy', sessionId: 'conv-111' },
+    { role: 'A2', cwd: process.cwd(), group: 'A', agent: 'agy', sessionId: 'conv-222', remoteControl: true },
+    { role: 'C1', cwd: process.cwd(), group: 'A', agent: 'claude', sessionId: 'sess-ccc' },
+    { role: 'DC1', cwd: process.cwd(), group: 'A', agent: 'devin-cloud', sessionId: 'devin-abc123' }
   ]
 });
-assert.strictEqual(restoredCount, 2);
+assert.strictEqual(restoredCount, 4);
 const restoredList = Array.from(panes.values());
-assert.strictEqual(restoredList[0].conversationId, 'conv-111');
-assert.strictEqual(restoredList[1].conversationId, 'conv-222');
+assert.strictEqual(restoredList[0].agent, 'agy');
+assert.strictEqual(restoredList[0].sessionId, 'conv-111');
+assert.strictEqual(restoredList[1].sessionId, 'conv-222');
 assert.strictEqual(restoredList[1].remoteControl, true);
+assert.strictEqual(restoredList[2].agent, 'claude');
+assert.strictEqual(restoredList[2].sessionId, 'sess-ccc');
+assert.strictEqual(restoredList[3].agent, 'devin-cloud');
+assert.strictEqual(restoredList[3].sessionId, 'devin-abc123');
+
+// 6b. Legacy state fields (wasAgy/conversationId, wasDevin/devinSessionId) still restore correctly
+const restoredLegacy = restorePreviousSession({
+  panes: [
+    { role: 'L1', cwd: process.cwd(), group: 'A', wasAgy: true, conversationId: 'conv-old' },
+    { role: 'L2', cwd: process.cwd(), group: 'B', wasDevin: true, devinSessionId: 'sess-old' }
+  ]
+});
+assert.strictEqual(restoredLegacy, 2);
+const legacyList = Array.from(panes.values());
+assert.strictEqual(legacyList[0].agent, 'agy');
+assert.strictEqual(legacyList[0].sessionId, 'conv-old');
+assert.strictEqual(legacyList[1].agent, 'devin');
+assert.strictEqual(legacyList[1].sessionId, 'sess-old');
+
+// 6c. Only one pane per agent gets --continue when no sessionId is known
+restorePreviousSession({
+  panes: [
+    { role: 'D1', cwd: process.cwd(), group: 'A', agent: 'devin', sessionId: 'sess-aaa' },
+    { role: 'D2', cwd: process.cwd(), group: 'B', agent: 'devin' },
+    { role: 'D3', cwd: process.cwd(), group: 'B', agent: 'devin' }
+  ]
+});
+const devinList = Array.from(panes.values());
+assert.strictEqual(devinList[0].agent, 'devin');
+assert.strictEqual(devinList[0].sessionId, 'sess-aaa');
+assert.strictEqual(devinList[1].agent, 'devin');
+assert.strictEqual(devinList[1].sessionId, null);
 
 // 7. Model usage scanner aggregates today's and 7-day weekly tokens per model accurately
 const tmpBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-brain-'));
