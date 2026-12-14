@@ -782,6 +782,8 @@ function createPane(opts = {}) {
     subagents: Array.isArray(opts.subagents) ? opts.subagents : [],
     buffer: '',
     queue: [],
+    kittyKeys: false,      // inner app pushed kitty keyboard protocol (\x1b[>Nu) — forward CSI-u input raw
+    modifyOtherKeys: 0,    // inner app pushed xterm modifyOtherKeys (\x1b[>4;Nm) — encode as CSI 27;mod;key~
     createdAt: Date.now(),
     proc: null,
     idleTimer: null,
@@ -844,6 +846,15 @@ function createPane(opts = {}) {
     } else if (pane.agent === 'devin' && DEVIN_CLOUD_URL_RE.test(raw)) {
       pane.agent = 'devin-cloud';
     }
+    // Keyboard-protocol modes the pane's app opted into (e.g. claude pushes >5u, opencode pushes >4;1m).
+    // Apps often emit <u (pop) then >Nu (push) in the same chunk — last writer wins.
+    let m, lastKeySeq, lastMok;
+    const keySeqRe = /\x1b\[(>\d+u|<u)/g;
+    while ((m = keySeqRe.exec(raw))) lastKeySeq = m[1];
+    if (lastKeySeq) pane.kittyKeys = lastKeySeq.startsWith('>');
+    const mokRe = /\x1b\[>4;(\d+)m/g;
+    while ((m = mokRe.exec(raw))) lastMok = +m[1];
+    if (lastMok !== undefined) pane.modifyOtherKeys = lastMok;
     if (startupCmd && !startupSent && (IS_WIN ? /PS [^\r\n]*>\s*$/ : /[\$#%❯»›]\s*$/).test(clean)) {
       setTimeout(sendStartupCmd, 80);
     }
