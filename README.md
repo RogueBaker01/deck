@@ -1,121 +1,176 @@
-# /deck — Multiplexor TUI Nativo para Antigravity (`agy`)
+# /deck — Native TUI Multiplexer for AI CLI Agents
 
-Multiplexor de terminales nativo en Windows Terminal inspirado en **cmux** y **wmux**, construido con `node-pty` y `@xterm/headless` (TrueColor, sin navegador) para orquestar múltiples sesiones de **Google Antigravity CLI (`agy`)** y terminales PowerShell.
+A native terminal multiplexer for **Linux (kitty)** inspired by **cmux** and **wmux**, built with `node-pty` and `@xterm/headless` (TrueColor, no browser) to orchestrate multiple **AI agent CLI** sessions — **Devin (`devin`)**, **Claude Code (`claude`)**, **Google Antigravity (`agy`)**, **OpenCode (`opencode`)** — plus plain POSIX terminals (`$SHELL`).
 
-## Características
+## Features
 
-- **TUI nativo en terminal**: Se abre directo en una pestaña de Windows Terminal (`wt.exe -w 0 new-tab`) al ejecutar `deck open` o `/deck` dentro de `agy`.
-- **Sidebar + Split Grid (hasta 4 paneles visibles)**:
-  - Tarjetas con número de panel, rol editable, grupo por color, estado (`Running` / `Waiting` / `Done`), última línea y rama Git.
-  - **Indicadores visuales y de sonido**: borde **verde** al terminar turno (`Done`) con notificación toast de Windows y alerta sonora; borde **azul** cuando espera confirmación (`Waiting`).
-  - **Scrollback por panel**: rueda del ratón para revisar historial (`[HISTORIAL]`); al escribir vuelve al final automáticamente.
-- **Aislamiento por defecto y Grupos por color**:
-  - `Aislado` (Gris) — **Modo por defecto**, sin comunicación cruzada.
-  - `Grupo A` (Esmeralda), `Grupo B` (Ámbar), `Grupo C` (Violeta), `Grupo D` (Rosa).
-- **Comunicación autónoma entre pares del mismo grupo**:
-  - `deck send <rol> "<mensaje>"` inyecta el mensaje directo en el PTY destino (o lo encola si está `Running`) e instruye al panel destino a confirmar/responder al terminar con `--reply` (evitando bucles infinitos de respuesta).
-- **Restauración de sesión**:
-  - Guarda el estado en `.deck-state.json` (roles, grupos, rutas y `conversationId` de `agy`) y al reabrir pregunta `[S]` para restaurar (`agy --conversation <id>`) o `[N]` para iniciar desde cero.
+- **Native TUI in your terminal**: Opens directly in a kitty tab (`kitten @ launch --type=tab`, via remote control) when running `deck open` or `/deck` inside an agent. Falls back to a new window of your `$TERMINAL`.
+- **Five agent modes** (spawn flags / prefix keys):
+  | Agent | CLI | Key | Spawn flag | Resume |
+  |---|---|---|---|---|
+  | Devin CLI (default) | `devin` | `d` | `--devin` | `devin --resume <id>` / `--continue` |
+  | Devin Cloud | `devin --cloud` | `v` | `--cloud` | `devin --cloud -r <id>` (id parsed from the `app.devin.ai/sessions/` URL) |
+  | Antigravity | `agy` | `a` | `--agy` | `agy --conversation <id>` / `--continue` |
+  | Antigravity RC | `agy --remote-control` | `r` | `--remote-control` | same as `agy` |
+  | Claude Code | `claude` | `c` | `--claude` | `claude --resume <id>` / `--continue` |
+  | OpenCode | `opencode` | `o` | `--opencode` | `opencode --session <id>` / `--continue` |
 
-## Requisitos e Instalación
+  `devin --cloud` sessions run on a cloud VM and appear in the Devin web/mobile app — steer them from your phone with the same account; closing the terminal does not stop them. Inside a local devin pane, `/handoff` moves the session to the cloud and `/pickup` brings a cloud session's PR branch back local.
+- **Sidebar + Split Grid (up to 4 visible panes)**:
+  - Cards with pane number, editable role, color group, status (`Running` / `Waiting` / `Done`), last line, agent badge and Git branch.
+  - **Visual & sound indicators**: pulsing **green** border on turn end (`Done`) with a desktop notification via `ai-notify`/`notify-send` and bell (`\x07`); **blue** border while awaiting confirmation (`Waiting`).
+  - **Per-pane scrollback**: mouse wheel to review history (`[HISTORY]`); typing snaps back to the bottom.
+- **Isolation by default + color Groups**:
+  - `Isolated` (Gray) — **default mode**, no cross-communication.
+  - `Group A` (Emerald), `Group B` (Amber), `Group C` (Violet), `Group D` (Rose).
+- **Autonomous peer messaging within the same group**:
+  - `deck send <role> "<message>"` injects the message straight into the target PTY (or queues it while `Running`) and instructs the target agent to confirm/reply when done via `--reply` (avoiding infinite reply loops).
+  - Agent type is auto-detected from PTY output (OSC titles, banners) so any pane running an agent gets the prompt-style message format.
+- **Session restore**:
+  - Saves state to `.deck-state.json` (roles, groups, cwd, agent type and per-agent `sessionId`, detected by scanning each agent's session store) and on reopen asks `[S]` to restore or `[N]` to start fresh.
+  - Claude sessions are matched via `~/.claude/projects/<cwd-slug>/*.jsonl`, Devin via `~/.local/share/devin/cli/transcripts/*.json`, OpenCode via `~/.local/share/opencode/opencode.db` (sqlite, needs `sqlite3`), Antigravity via `~/.gemini/*/brain/`.
 
-- **Node.js** (v18+ recomendado)
-- **Windows Terminal** (`wt.exe`) para abrir en pestaña nativa con `--tab` (o fallback automático a PowerShell)
-- **Google Antigravity CLI (`agy`)** en el `PATH` si vas a lanzar sesiones de agente
-- **Build tools de Windows** (solo si `node-pty` requiere compilar el módulo nativo)
+## Requirements & Installation
 
-```powershell
-git clone <url-del-repo> C:\Users\Rogue\deck
-cd C:\Users\Rogue\deck
+- **Node.js** (v18+ recommended)
+- **kitty** with `allow_remote_control yes` and `listen_on unix:/tmp/kitty-rc` for native tab opening with `--tab` (or any supported `$TERMINAL` as fallback: wezterm, alacritty, foot, ghostty, gnome-terminal, konsole, xterm)
+- **Agent CLIs** in `PATH`: `devin`, `agy`, `claude`, `opencode` (install the ones you use)
+- **`ai-notify`** in `PATH` (dotfiles notification helper; optional — set `DECK_NO_NOTIFY=1` to disable)
+- **`sqlite3`** (optional, only for OpenCode session-id detection)
+- **Build tools** (`base-devel`: python3, make, g++) only if `node-pty` needs to compile the native module
+
+```bash
+git clone <repo-url> ~/Personal/deck
+cd ~/Personal/deck
 npm install
 
-# Opcional: exponer el comando `deck` globalmente
-npm link
+# Expose the `deck` command globally (no sudo):
+ln -sf ~/Personal/deck/bin/deck.js ~/.local/bin/deck
+# or with npm: npm link (needs write access to the global prefix)
 ```
 
-## Inicio Rápido
+## Quick Start
 
-```powershell
-# Abrir en la terminal actual
+```bash
+# Open in the current terminal
 npm start
-# o con el CLI global:
+# or with the global CLI:
 deck open
 
-# Abrir en una pestaña nueva de Windows Terminal
-node "C:\Users\Rogue\deck\bin\deck.js" open --tab
+# Open in a new kitty tab
+deck open --tab
 ```
 
-## Atajos y Ratón en el TUI
+By default `/deck` boots with a `devin` pane (`Main Agent`). Spawn other agents with `Ctrl+B` + key or `deck spawn`.
 
-| Atajo / Acción | Función |
+## Shortcuts & Mouse in the TUI
+
+Commands use a **tmux-style prefix**: press `Ctrl+B`, release, then the command key. While armed, the bottom bar shows the available keys.
+
+| Prefix + | Function |
 |---|---|
-| `F1` | Nueva terminal PowerShell (Aislada) |
-| `F3` | Nueva sesión `agy` (Aislada) |
-| `F4` | Nueva sesión `agy --remote-control` (Aislada) |
-| `F5` o clic en pill de grupo | Cambiar grupo (`Aislado` → `A` → `B` → `C` → `D`) |
-| `F6` | Renombrar rol del panel enfocado |
-| `F7` | Cerrar panel enfocado |
-| `Tab` / `Alt+Tab` | Siguiente terminal |
-| `Shift+Tab` | Terminal anterior |
-| `Ctrl+Q` | Guardar sesión y salir |
-| Clic en tarjeta o panel | Enfocar panel |
-| Rueda del ratón | Scroll en el historial del panel |
+| `t` | New POSIX terminal (`$SHELL`, isolated) |
+| `d` | New `devin` session (Isolated) |
+| `v` | New `devin --cloud` session (Isolated) — visible/steerable from the Devin app |
+| `a` | New `agy` session (Isolated) |
+| `r` | New `agy --remote-control` session (Isolated) |
+| `c` | New `claude` session (Isolated) |
+| `o` | New `opencode` session (Isolated) |
+| `g` or click group pill | Switch group (`Isolated` → `A` → `B` → `C` → `D`) |
+| `n` | Rename focused pane's role |
+| `x` | Close focused pane |
+| `1-9` | Jump to pane number N |
+| `q` | Save session and quit |
+| `?` / `h` | Help overlay with all keys |
+| `Ctrl+B` (again) | Send a literal `^B` byte to the focused pane |
 
-## Referencia CLI
-
-> Nota: Dentro de cada panel, `/deck` inyecta `DECK_PORT`, `DECK_PANE_ID`, `DECK_ROLE` y `DECK_GROUP` automáticamente para que `peers`, `role`, `group` y `send` identifiquen al remitente.
-
-| Comando | Descripción |
+| Direct key / action | Function |
 |---|---|
-| `deck open [--tab]` | Abre el TUI (alias: `tui`, `ui`). `--tab` fuerza nueva pestaña en Windows Terminal. |
-| `deck list` | Lista todos los paneles activos, su grupo, estado y directorio. |
-| `deck peers` | Lista únicamente los compañeros en el mismo grupo que el panel actual. |
-| `deck spawn [rol] [opciones]` | Crea un nuevo panel (alias: `split`). Opciones: `--role <rol>`, `--group <A..D>`, `--cwd <ruta>`, `--agy`, `--remote-control`, `--prompt "<texto>"`. |
-| `deck role [panel] <nuevo-rol>` | Cambia el rol/etiqueta de un panel (por defecto el panel actual). |
-| `deck link <rol1> <rol2> [A\|B\|C\|D]` | Vincula dos paneles en el mismo grupo de color (por defecto `A`). |
-| `deck group [panel] <A\|B\|C\|D\|isolated>` | Asigna un panel a un grupo o lo devuelve a `isolated`. |
-| `deck isolate [panel]` | Pone un panel en modo `Aislado`. |
-| `deck send <rol> "<mensaje>" [--reply] [--force]` | Envía un mensaje a un compañero del mismo grupo (`--reply` marca que es respuesta y omite pedir confirmación; `--force` fuerza envío fuera de contexto PTY). |
+| `Ctrl+1-9` | Jump straight to pane N (kitty keyboard protocol) |
+| `Tab` / `Alt+Tab` | Next terminal |
+| `Shift+Tab` | Previous terminal |
+| `Ctrl+Q` | Save session and quit |
+| Click card or pane | Focus pane |
+| Mouse wheel | Scroll pane history |
 
-### Ejemplos
+## CLI Reference
 
-```powershell
-# Crear paneles en Grupo A
-node "C:\Users\Rogue\deck\bin\deck.js" spawn --role "api" --group A --agy
-node "C:\Users\Rogue\deck\bin\deck.js" spawn --role "ui" --group A --remote-control
+> Note: Inside each pane, `/deck` injects `DECK_PORT`, `DECK_PANE_ID`, `DECK_ROLE` and `DECK_GROUP` automatically so `peers`, `role`, `group` and `send` identify the sender.
 
-# Renombrar y vincular paneles existentes
-node "C:\Users\Rogue\deck\bin\deck.js" role "api" "backend"
-node "C:\Users\Rogue\deck\bin\deck.js" link "backend" "ui" A
+| Command | Description |
+|---|---|
+| `deck open [--tab]` | Open the TUI (aliases: `tui`, `ui`). `--tab` forces a new kitty tab. |
+| `deck list` | List all active panes with agent, group, status and directory. |
+| `deck peers` | List only the peers in the current pane's group. |
+| `deck spawn [role] [options]` | Create a new pane (alias: `split`). Options: `--role <role>`, `--group <A..D>`, `--cwd <path>`, `--devin`, `--cloud`, `--agy`, `--claude`, `--opencode`, `--remote-control`, `--prompt "<text>"`. |
+| `deck role [pane] <new-role>` | Change a pane's role/label (defaults to current pane). |
+| `deck link <role1> <role2> [A\|B\|C\|D]` | Link two panes into the same color group (default `A`). |
+| `deck group [pane] <A\|B\|C\|D\|isolated>` | Assign a pane to a group or move it back to `isolated`. |
+| `deck isolate [pane]` | Set a pane to `Isolated` mode. |
+| `deck send <role> "<message>" [--reply] [--force]` | Send a message to a same-group peer (`--reply` marks it as a response and skips confirmation request; `--force` sends outside PTY context). |
 
-# Enviar mensaje al compañero del mismo grupo
-node "C:\Users\Rogue\deck\bin\deck.js" send "ui" "Endpoint /users listo"
+### Examples
 
-# Volver a aislar un panel
-node "C:\Users\Rogue\deck\bin\deck.js" isolate "backend"
+```bash
+# Create panes in Group A with different agents
+deck spawn --role "api" --group A --devin
+deck spawn --role "ui" --group A --claude
+deck spawn --role "reviewer" --group A --opencode
+
+# Cloud Devin (steerable from the Devin mobile/web app)
+deck spawn --role "cloud-runner" --cloud
+
+# Rename and link existing panes
+deck role "api" "backend"
+deck link "backend" "ui" A
+
+# Send a message to a same-group peer
+deck send "ui" "Endpoint /users is ready"
+
+# Move a pane back to isolated
+deck isolate "backend"
 ```
 
-## Variables de Entorno
+## Environment Variables
 
-| Variable | Por defecto | Uso |
+| Variable | Default | Use |
 |---|---|---|
-| `DECK_PORT` | `4777` | Puerto HTTP/WebSocket del servidor local de `/deck`. |
-| `DECK_NO_NOTIFY` | `0` | Pon `1` para desactivar notificaciones toast y alertas sonoras en Windows. |
-| `DECK_NO_STATE` | `0` | Pon `1` para no leer ni escribir `.deck-state.json`. |
-| `DECK_NO_DEFAULT_PANE` | `0` | Pon `1` para iniciar el servidor sin crear un panel PowerShell inicial. |
+| `DECK_PORT` | `4777` | HTTP/WebSocket port of the local `/deck` server. |
+| `DECK_NO_NOTIFY` | `0` | Set to `1` to disable desktop notifications (`ai-notify`) and sound alerts. |
+| `DECK_NOTIFY_BIN` | `ai-notify` | Alternative notification binary (receives `deck notification` + JSON on stdin). |
+| `DECK_SHELL` | `$SHELL` | Shell to use inside panes (defaults to your login shell, `bash` if unset). |
+| `DECK_NO_STATE` | `0` | Set to `1` to skip reading/writing `.deck-state.json`. |
+| `DECK_NO_DEFAULT_PANE` | `0` | Set to `1` to start the server without the initial `devin` pane. |
 
-## Estructura del Proyecto
+## Project Structure
 
 - `bin/deck.js` — CLI (`open`, `list`, `peers`, `spawn`, `role`, `link`, `group`, `isolate`, `send`).
-- `tui.js` — Interfaz TUI nativa (renderizado ANSI TrueColor, ratón SGR, `@xterm/headless`, atajos).
-- `server.js` — Daemon HTTP/WebSocket, gestión de PTYs (`node-pty`), grupos, cola de mensajes, notificaciones y `.deck-state.json`.
-- `public/index.html` — Vista web auxiliar servida en `http://127.0.0.1:4777`.
-- `test.js` — Pruebas unitarias de aislamiento, grupos, mensajería y restauración de sesión.
+- `bin/deck` — POSIX (`sh`) wrapper to invoke the CLI from panes/PATH; `bin/deck.cmd` is the Windows equivalent.
+- `tui.js` — Native TUI (ANSI TrueColor rendering, SGR mouse, `@xterm/headless`, shortcuts).
+- `server.js` — HTTP/WebSocket daemon, PTY management (`node-pty`), `AGENTS` registry (detect/start/resume per agent), groups, message queue, notifications and `.deck-state.json`.
+- `notify.ps1` — Native toast notification (Windows only; Linux uses `ai-notify`).
+- `public/index.html` — Auxiliary web view served at `http://127.0.0.1:4777`.
+- `test.js` — Unit tests for isolation, groups, messaging and session restore.
 
-## Pruebas
+## Adding a new agent
 
-```powershell
+`server.js` keeps an `AGENTS` registry. Each entry defines:
+
+```js
+myagent: {
+  label: 'myagent',
+  detect: (raw, clean) => /signature/i.test(raw),       // PTY output signature
+  sessionId: (pane) => /* find newest session id */ ,   // optional, for resume
+  startCmd: (pane, opts) => `myagent${opts.sessionId ? ` --resume ${opts.sessionId}` : (opts.continueSession ? ' --continue' : '')}`
+}
+```
+
+Then wire a spawn flag in `bin/deck.js` and a prefix key in `tui.js`.
+
+## Tests
+
+```bash
 npm test
-# o directamente:
+# or directly:
 node test.js
 ```
