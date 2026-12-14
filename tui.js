@@ -403,7 +403,6 @@ function render() {
       '   g cycle group   n rename   x close pane',
       '   1-9 jump to pane   q save & quit   ? this help',
       '',
-      ' Ctrl+1-9 jumps straight to pane N (no prefix)',
       ' Ctrl+B Ctrl+B  sends a literal ^B to the pane',
       ' Tab / Shift+Tab  switch pane · wheel scroll · Ctrl+Q quit'
     ];
@@ -567,7 +566,7 @@ function kittyToLegacy(code, mods) {
     return null;
   }
   if (code === 9) return shift && !alt ? '\x1b[Z' : a + '\t';
-  if (code === 13) return a + '\r';
+  if (code === 13) return (shift || alt) ? '\x1b\r' : '\r';
   if (code === 27) return a + '\x1b';
   if (code === 127) return a + '\x7f';
   if (shift && code >= 97 && code <= 122) code -= 32;
@@ -579,19 +578,23 @@ function handleKeyInput(buf) {
   let str = buf.toString('utf8');
   if (str.includes('\x1b[<') && handleMouse(str)) return;
 
-  // kitty keyboard protocol: decode CSI-u events (Ctrl+digit is intercepted below, the rest is translated to legacy bytes)
-  let ctrlDigit = 0;
+  // kitty keyboard protocol: decode CSI-u events; forward in the format the pane's app opted into, else translate to legacy bytes
   const km = str.match(/^\x1b\[(\d+)(?::\d+)?(?:;(\d+))?(?::\d+)?u/);
   if (km) {
     const rest = str.slice(km[0].length);
     if (rest) process.nextTick(() => handleKeyInput(Buffer.from(rest, 'utf8')));
     const code = +km[1];
-    const mods = (km[2] ? +km[2] : 1) - 1;
-    if ((mods & 4) && !(mods & 2) && code >= 49 && code <= 57) {
-      ctrlDigit = code - 48;
-      str = '';
+    const mods = km[2] ? +km[2] : 1;
+    const bits = mods - 1;
+    const p = panes.get(focusedId);
+    const deckOwned = code === 9 || ((bits & 4) && (code === 113 || code === 98)); // Tab-mods, Ctrl+Q, Ctrl+B stay deck keys
+    const deckCtx = promptMode || pendingRestore || showHelp; // deck's own prompts always take legacy bytes
+    if (p && p.kittyKeys && !deckOwned && !deckCtx) {
+      str = km[0]; // app speaks kitty protocol (e.g. claude) — pass the raw CSI-u event
+    } else if (p && p.modifyOtherKeys && (bits & 1) && !deckOwned && !deckCtx) {
+      str = `\x1b[27;${mods};${code}~`; // xterm modifyOtherKeys (e.g. opencode) — e.g. Shift+Enter = CSI 27;2;13~
     } else {
-      const legacy = kittyToLegacy(code, mods);
+      const legacy = kittyToLegacy(code, bits);
       if (legacy === null) return;
       str = legacy;
     }
@@ -655,15 +658,6 @@ function handleKeyInput(buf) {
     if (str === '\x1b') { promptMode = null; scheduleRender(); return; }
     if (str === '\x7f' || str === '\b') { promptMode.buffer = promptMode.buffer.slice(0, -1); scheduleRender(); return; }
     if (str >= ' ') { promptMode.buffer += str; scheduleRender(); return; }
-    return;
-  }
-
-  // Ctrl+1..9: jump straight to pane N (kitty keyboard protocol)
-  if (ctrlDigit) {
-    prefixArmed = false;
-    const t = Array.from(panes.values()).find(pp => pp.num === ctrlDigit);
-    if (t) { focusedId = t.id; t.clearAlerts(); }
-    scheduleRender();
     return;
   }
 
