@@ -335,15 +335,19 @@
     <div class="topbar-left">
       <div class="brand">
         <span>/deck</span>
-        <span id="alertBadge" class="badge-alert-count">0 esperando</span>
+        <span id="alertBadge" class="badge-alert-count">0 waiting</span>
       </div>
-      <button class="btn btn-primary" onclick="spawnPane({ autoAgy: false })">+ Terminal</button>
-      <button class="btn" onclick="spawnPane({ autoAgy: true, remoteControl: false })">+ agy</button>
-      <button class="btn" onclick="spawnPane({ autoAgy: true, remoteControl: true })">+ agy --remote-control</button>
+      <button class="btn btn-primary" onclick="spawnPane({})">+ Terminal</button>
+      <button class="btn" onclick="spawnPane({ agent: 'devin' })">+ devin</button>
+      <button class="btn" onclick="spawnPane({ agent: 'devin-cloud' })">+ devin --cloud</button>
+      <button class="btn" onclick="spawnPane({ agent: 'claude' })">+ claude</button>
+      <button class="btn" onclick="spawnPane({ agent: 'agy' })">+ agy</button>
+      <button class="btn" onclick="spawnPane({ agent: 'agy', remoteControl: true })">+ agy --remote-control</button>
+      <button class="btn" onclick="spawnPane({ agent: 'opencode' })">+ opencode</button>
     </div>
     <div class="topbar-right">
-      <span style="color:var(--muted);font-size:11px;">Doble clic en el nombre para cambiar rol · Clic en el grupo para vincular/aislar</span>
-      <button class="btn" onclick="clearAllAttention()">Limpiar alertas azules</button>
+      <span style="color:var(--muted);font-size:11px;">Double-click the name to rename · Click the group to link/isolate</span>
+      <button class="btn" onclick="clearAllAttention()">Clear blue alerts</button>
     </div>
   </header>
 
@@ -384,7 +388,7 @@
 
     function renameRole(paneId, currentRole, ev) {
       if (ev) ev.stopPropagation();
-      const next = prompt('Rol / Etiqueta para esta terminal:', currentRole);
+      const next = prompt('Role / label for this terminal:', currentRole);
       if (next && next.trim()) {
         fetch(`/api/panes/${encodeURIComponent(paneId)}`, {
           method: 'PATCH',
@@ -395,9 +399,9 @@
     }
 
     function spawnPane(opts = {}) {
-      const role = opts.role || prompt('Etiqueta / Rol de la nueva terminal (ej: api, reset-usb, browser):', `Agente ${state.panes.length + 1}`);
+      const role = opts.role || prompt('Label / role for the new pane (e.g. api, reset-usb, browser):', `Agent ${state.panes.length + 1}`);
       if (role === null) return;
-      const cwd = opts.cwd || prompt('Directorio (deja vacío para usar el actual):', '');
+      const cwd = opts.cwd || prompt('Directory (leave empty for current):', '');
       fetch('/api/panes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -466,7 +470,7 @@
       // Top alert counter
       const waitingCount = state.panes.filter(p => p.attention).length;
       const badge = document.getElementById('alertBadge');
-      badge.textContent = `${waitingCount} esperando`;
+      badge.textContent = `${waitingCount} waiting`;
       badge.className = 'badge-alert-count' + (waitingCount > 0 ? ' visible' : '');
 
       // Sidebar cards
@@ -475,7 +479,7 @@
       const globalSubs = (state.agySessions && state.agySessions[0] && state.agySessions[0].subagents) || [];
 
       for (const p of state.panes) {
-        const gMeta = p.groupMeta || { label: 'Aislado', color: '#52525b' };
+        const gMeta = p.groupMeta || { label: 'Isolated', color: '#52525b' };
         const card = document.createElement('div');
         card.className = `card${p.id === focusedPaneId ? ' active' : ''}${p.attention ? ' attention' : ''}`;
         card.style.borderLeftColor = gMeta.color;
@@ -486,18 +490,18 @@
           ? `<div class="subagents-list">${subs.map(s => `<span class="sub-chip">↳ ${s}</span>`).join('')}</div>`
           : '';
 
-        const shortCwd = p.cwd.replace(/^C:\\Users\\[^\\]+/i, '~').replace(/\\/g, '/');
+        const shortCwd = p.cwd.replace(/^C:\\Users\\[^\\]+/i, '~').replace(/^\/home\/[^/]+/, '~').replace(/\\/g, '/');
         const gitAndPath = `${p.branch ? p.branch + ' · ' : ''}${shortCwd}`;
 
         card.innerHTML = `
           <div class="card-row-1">
             <div class="card-title-wrap">
               <span class="pane-num">${p.num}</span>
-              <span class="card-role" title="Doble clic para renombrar">${p.role}</span>
+              <span class="card-role" title="Double-click to rename">${p.role}</span>
             </div>
-            <button class="group-pill" style="background:${gMeta.color}" title="Clic para cambiar Aislado / Grupo A..D">${gMeta.label}</button>
+            <button class="group-pill" style="background:${gMeta.color}" title="Click to switch Isolated / Group A..D">${gMeta.label}</button>
           </div>
-          <div class="card-preview">${p.lastLine || 'Listo'}</div>
+          <div class="card-preview">${p.lastLine || 'Ready'}</div>
           ${subsHtml}
           <div class="card-meta">
             <span><span class="status-dot status-${p.status}"></span>${p.status}${p.remoteControl ? ' · RC' : ''}</span>
@@ -521,7 +525,7 @@
       }
 
       for (const p of state.panes) {
-        const gMeta = p.groupMeta || { label: 'Aislado', color: '#52525b' };
+        const gMeta = p.groupMeta || { label: 'Isolated', color: '#52525b' };
         let entry = terms.get(p.id);
         if (!entry) {
           const box = document.createElement('section');
@@ -534,20 +538,20 @@
             <div class="pane-header">
               <div class="pane-header-left">
                 <span class="pane-num">${p.num}</span>
-                <span class="pane-title" title="Clic para cambiar rol">${p.role}</span>
+                <span class="pane-title" title="Click to rename role">${p.role}</span>
                 <button class="group-pill hdr-group" style="background:${gMeta.color}">${gMeta.label}</button>
                 <span class="pane-cwd"></span>
               </div>
               <div class="pane-header-right">
-                <button class="icon-btn btn-split" title="Abrir otro panel en la misma carpeta">[+]</button>
-                <button class="icon-btn btn-close" title="Cerrar terminal">[x]</button>
+                <button class="icon-btn btn-split" title="Open another pane in the same folder">[+]</button>
+                <button class="icon-btn btn-close" title="Close pane">[x]</button>
               </div>
             </div>
             <div class="term-container"></div>
             <div class="group-bar">
-              <span style="color:#9ca3af;">Enviar a:</span>
+              <span style="color:#9ca3af;">Send to:</span>
               <select class="peer-select"></select>
-              <input class="peer-input" type="text" placeholder="Mensaje al compañero de grupo (Enter)..." />
+              <input class="peer-input" type="text" placeholder="Message to group peer (Enter)..." />
             </div>
           `;
           grid.appendChild(box);

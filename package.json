@@ -1,7 +1,7 @@
 {
   "name": "agy-deck",
   "version": "0.2.0",
-  "description": "Lightweight cmux-inspired TUI terminal multiplexer for Google Antigravity (agy) on Windows",
+  "description": "Lightweight cmux-inspired TUI terminal multiplexer for Google Antigravity (agy) on Linux (kitty) and Windows",
   "main": "tui.js",
   "bin": {
     "deck": "./bin/deck.js"
@@ -16,5 +16,8 @@
     "node-pty": "^1.1.0",
     "ws": "^8.18.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "allowScripts": {
+    "node-pty@1.1.0": true
+  }
 }

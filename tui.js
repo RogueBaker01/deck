@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyWindows, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -37,6 +37,8 @@ let focusedId = null;
 let promptMode = null; // { kind: 'role'|'send', buffer: '', targetId }
 let pendingRestore = null;
 let statusBanner = '';
+let prefixArmed = false; // Ctrl+B pressed, waiting for the command key
+let showHelp = false;
 let renderTimer = null;
 let pulseTimer = null;
 let lastGridBoxes = []; // [{ id, r, c, w, h }]
@@ -230,9 +232,9 @@ function render() {
   let out = '\x1b[?25l'; // hide cursor during paint
 
   // 1. Topbar (Row 1)
-  const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} esperando `)) + ' ' : '') +
-                   (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} listo `)) + ' ' : '');
-  const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[F1]+Term [F3]+agy [F4]+agy-RC [F5]Grupo [F6]Rol [F7]Cerrar [Ctrl+Q]Salir')}`;
+  const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
+                   (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '');
+  const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}`;
   out += moveTo(1, 1) + bg(RGB.bgTop, trunc(topLeft, cols + 40));
 
   // 2. Sidebar (Cols 1..sidebarW, Rows 2..rows-1)
@@ -255,9 +257,9 @@ function render() {
     const pillColEnd = pillColStart + pillText.length - 1;
 
     out += moveTo(sRow, 1) + bar + bg(cardBg, trunc(titleStr, padTitle) + pill) + fg(RGB.border, '│');
-    const subTxt = p.subagents && p.subagents.length ? `↳ ${p.subagents.join(', ')}` : (p.lastLine || 'Listo');
+    const subTxt = p.subagents && p.subagents.length ? `↳ ${p.subagents.join(', ')}` : (p.lastLine || 'Ready');
     out += moveTo(sRow + 1, 1) + bar + bg(cardBg, fg(highlightColor || RGB.muted, trunc(subTxt, innerW))) + fg(RGB.border, '│');
-    const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} cola` : '';
+    const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} queued` : '';
     const metaTxt = `${p.status}${p.remoteControl ? '·RC' : ''}${qTxt} ${p.branch ? '· ' + p.branch : ''}`;
     out += moveTo(sRow + 2, 1) + bar + bg(cardBg, fg(RGB.muted, trunc(metaTxt, innerW))) + fg(RGB.border, '│');
     out += moveTo(sRow + 3, 1) + fg(highlightColor || RGB.border, '─'.repeat(sidebarW - 1) + '┤');
@@ -269,7 +271,7 @@ function render() {
     const quota = getModelQuota();
     if (quota && quota.pools && quota.pools.length) {
       const planTag = quota.planName ? ` · ${quota.planName}` : '';
-      out += moveTo(sRow, 1) + fg(RGB.focus, bold(trunc(` Cuota Restante${planTag}`, sidebarW - 1))) + fg(RGB.border, '│');
+      out += moveTo(sRow, 1) + fg(RGB.focus, bold(trunc(` Remaining Quota${planTag}`, sidebarW - 1))) + fg(RGB.border, '│');
       sRow++;
       for (const pool of quota.pools) {
         if (sRow + 1 >= rows) break;
@@ -282,7 +284,7 @@ function render() {
         const eta = formatResetEta(pool.resetTime);
         const isWeekly = pool.resetTime && (Date.parse(pool.resetTime) - Date.now()) > 24 * 3600000;
         const shortPool = pool.label.replace('Gemini 4 / Flash', 'Gemini').replace('Claude / GPT', 'Claude/GPT');
-        const scopeLabel = isWeekly ? `Sem · ${shortPool}` : `5h · ${shortPool}`;
+        const scopeLabel = isWeekly ? `Wk · ${shortPool}` : `5h · ${shortPool}`;
         const nameW = Math.max(4, sidebarW - 4 - rightTxt.length - 1);
         const nameStr = trunc(scopeLabel, nameW);
         const padMid = ' '.repeat(Math.max(1, (sidebarW - 4) - nameStr.length - rightTxt.length));
@@ -292,7 +294,7 @@ function render() {
         sRow += 2;
       }
       if (sRow < rows && quota.promptCredits != null) {
-        out += moveTo(sRow, 1) + fg(RGB.muted, trunc(` Créditos: ${quota.promptCredits}P · ${quota.flowCredits ?? 0}F`, sidebarW - 1)) + fg(RGB.border, '│');
+        out += moveTo(sRow, 1) + fg(RGB.muted, trunc(` Credits: ${quota.promptCredits}P · ${quota.flowCredits ?? 0}F`, sidebarW - 1)) + fg(RGB.border, '│');
         sRow++;
       }
       if (sRow < rows) {
@@ -303,17 +305,17 @@ function render() {
   }
   if (sRow + 2 < rows) {
     const innerW = sidebarW - 2;
-    out += moveTo(sRow, 1) + fg(RGB.muted, trunc(' Comunicación entre IAs', sidebarW - 1)) + fg(RGB.border, '│');
+    out += moveTo(sRow, 1) + fg(RGB.muted, trunc(' Agent messaging', sidebarW - 1)) + fg(RGB.border, '│');
     sRow++;
     const recent = commLog.slice(-Math.max(1, Math.floor((rows - sRow) / 2))).reverse();
     if (!recent.length) {
-      out += moveTo(sRow, 1) + fg(RGB.muted, trunc(' Sin mensajes aún', sidebarW - 1)) + fg(RGB.border, '│');
+      out += moveTo(sRow, 1) + fg(RGB.muted, trunc(' No messages yet', sidebarW - 1)) + fg(RGB.border, '│');
       sRow++;
     } else {
       for (const m of recent) {
         if (sRow + 1 >= rows) break;
         const gCol = RGB[m.group] || RGB.muted;
-        const hdr = `${m.from} → ${m.to}${m.queued ? ' [cola]' : ''}`;
+        const hdr = `${m.from} → ${m.to}${m.queued ? ' [queued]' : ''}`;
         out += moveTo(sRow, 1) + fg(gCol, '•') + fg(RGB.focus, trunc(' ' + hdr, innerW)) + fg(RGB.border, '│');
         out += moveTo(sRow + 1, 1) + ' ' + fg(RGB.muted, trunc(m.text, innerW)) + fg(RGB.border, '│');
         sRow += 2;
@@ -353,14 +355,14 @@ function render() {
 
     const hdrPrefix = ` [${pane.num}] ${pane.role} `;
     const hdrGroup = `(${gLabel})`;
-    const doneTag = pane.done ? ' [LISTO]' : '';
-    const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${doneTag}${isScrolled ? ' [HISTORIAL]' : ''} `;
+    const doneTag = pane.done ? ' [DONE]' : '';
+    const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${pane.agent ? ` [${pane.agent}]` : ''}${doneTag}${isScrolled ? ' [HISTORY]' : ''} `;
     const topLine = ch.tl + hdrTxt.slice(0, innerW).padEnd(innerW, ch.h) + ch.tr;
     const restoreBorder = pane.done ? `\x1b[48;2;${doneBorderBg}m\x1b[38;2;${borderRgb}m` : `\x1b[38;2;${borderRgb}m`;
     let paintedTop = paintBorder(topLine)
       .replace(hdrGroup, fg(gColor, hdrGroup) + restoreBorder);
     if (doneTag) {
-      paintedTop = paintedTop.replace(doneTag, bg(donePulseRgb, bold(' LISTO ')) + restoreBorder);
+      paintedTop = paintedTop.replace(doneTag, bg(donePulseRgb, bold(' DONE ')) + restoreBorder);
     }
     out += moveTo(r, c) + paintedTop;
 
@@ -381,18 +383,43 @@ function render() {
   }
 
   // 4. Bottom Status / Prompt Bar (Row rows)
-  let bottomTxt = statusBanner || ' Aislado por defecto · Clic o Tab para cambiar foco · F5 cambia grupo';
+  let bottomTxt = statusBanner || ' Isolated by default · Click or Tab to switch focus · Ctrl+B ? for all keys';
+  if (prefixArmed) {
+    bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · q quit · ? help';
+  }
   if (pendingRestore) {
     const names = pendingRestore.panes.map(p => p.role).slice(0, 4).join(', ');
-    bottomTxt = ` ¿Restaurar sesión anterior (${pendingRestore.panes.length} paneles: ${names})? [S] Sí, restaurar  [N] No`;
+    bottomTxt = ` Restore previous session (${pendingRestore.panes.length} panes: ${names})? [S] Yes, restore  [N] No`;
   } else if (promptMode) {
-    const label = promptMode.kind === 'role' ? 'Nuevo rol: ' : 'Enviar a compañero (rol:mensaje): ';
+    const label = promptMode.kind === 'role' ? 'New role: ' : 'Send to peer (role:message): ';
     bottomTxt = ' ' + bold(label) + promptMode.buffer;
+  }
+  if (showHelp) {
+    const help = [
+      ' Ctrl+B is the prefix — press it, then one key:',
+      '',
+      '   t +terminal   d +devin    v +devin --cloud',
+      '   a +agy        r +agy-RC   c +claude   o +opencode',
+      '   g cycle group   n rename   x close pane',
+      '   1-9 jump to pane   q save & quit   ? this help',
+      '',
+      ' Ctrl+B Ctrl+B  sends a literal ^B to the pane',
+      ' Tab / Shift+Tab  switch pane · wheel scroll · Ctrl+Q quit'
+    ];
+    const w = Math.max(...help.map(l => l.length)) + 4;
+    const h = help.length + 2;
+    const r0 = Math.max(2, Math.floor((rows - h) / 2));
+    const c0 = Math.max(4, Math.floor((cols - w) / 2));
+    out += moveTo(r0, c0) + bg(RGB.bgTop, ' '.repeat(w));
+    help.forEach((l, i) => {
+      out += moveTo(r0 + 1 + i, c0) + bg(RGB.bgTop, '  ' + l + ' '.repeat(Math.max(0, w - 2 - l.length)));
+    });
+    out += moveTo(r0 + h - 1, c0) + bg(RGB.bgTop, ' '.repeat(w));
   }
   out += moveTo(rows, 1) + (pendingRestore ? bg(RGB.blue, bold(trunc(bottomTxt, cols))) : bg(RGB.bgTop, trunc(bottomTxt, cols)));
 
   if (promptMode) {
-    const pLen = (promptMode.kind === 'role' ? 12 : 36) + promptMode.buffer.length;
+    const pLen = (promptMode.kind === 'role' ? 11 : 29) + promptMode.buffer.length;
     out += moveTo(rows, Math.min(cols, pLen + 1)) + '\x1b[?25h';
   } else if (cursorTarget) {
     out += moveTo(cursorTarget.r, cursorTarget.c) + '\x1b[?25h';
@@ -433,7 +460,7 @@ function handleMouse(str) {
     if (btn === 32 && dragState) {
       if (dragState.kind === 'resize-sidebar') {
         customSidebarW = Math.max(16, Math.min(lastLayout.cols - 24, col));
-        statusBanner = ` Ancho panel lateral: ${customSidebarW}`;
+        statusBanner = ` Sidebar width: ${customSidebarW}`;
         scheduleRender();
       } else if (dragState.kind === 'resize-grid-x') {
         splitRatioX = Math.max(0.2, Math.min(0.8, (col - lastLayout.gridX) / lastLayout.gridW));
@@ -451,7 +478,7 @@ function handleMouse(str) {
           const targetId = targetCard ? targetCard.id : (targetBox ? targetBox.id : null);
           if (targetId && targetId !== dragState.paneId && swapPanes(dragState.paneId, targetId)) {
             focusedId = dragState.paneId;
-            statusBanner = ' Panel reordenado';
+            statusBanner = ' Pane reordered';
             scheduleRender();
           }
         }
@@ -523,9 +550,58 @@ function handleMouse(str) {
   return handled;
 }
 
+// Translate a kitty-keyboard-protocol CSI-u key event back to legacy bytes for the PTY
+function kittyToLegacy(code, mods) {
+  const shift = mods & 1, alt = mods & 2, ctrl = mods & 4;
+  const a = alt ? '\x1b' : '';
+  if (ctrl) {
+    if (code >= 97 && code <= 122) return a + String.fromCharCode(code - 96);
+    if (code >= 64 && code <= 95) return a + String.fromCharCode(code - 64);
+    if (code === 32) return a + '\x00';
+    if (code >= 48 && code <= 57) return a + String.fromCharCode(code);
+    if (code === 13) return a + '\r';
+    if (code === 9) return a + '\t';
+    if (code === 27) return a + '\x1b';
+    if (code === 127) return a + '\x7f';
+    return null;
+  }
+  if (code === 9) return shift && !alt ? '\x1b[Z' : a + '\t';
+  if (code === 13) return (shift || alt) ? '\x1b\r' : '\r';
+  if (code === 27) return a + '\x1b';
+  if (code === 127) return a + '\x7f';
+  if (shift && code >= 97 && code <= 122) code -= 32;
+  if (code <= 0x10ffff) return a + String.fromCodePoint(code);
+  return null;
+}
+
 function handleKeyInput(buf) {
-  const str = buf.toString('utf8');
+  let str = buf.toString('utf8');
   if (str.includes('\x1b[<') && handleMouse(str)) return;
+
+  // kitty keyboard protocol: decode CSI-u events; forward in the format the pane's app opted into, else translate to legacy bytes
+  const km = str.match(/^\x1b\[(\d+)(?::\d+)?(?:;(\d+))?(?::\d+)?u/);
+  if (km) {
+    const rest = str.slice(km[0].length);
+    if (rest) process.nextTick(() => handleKeyInput(Buffer.from(rest, 'utf8')));
+    const code = +km[1];
+    const mods = km[2] ? +km[2] : 1;
+    const bits = mods - 1;
+    const p = panes.get(focusedId);
+    const deckOwned = code === 9 || ((bits & 4) && (code === 113 || code === 98)); // Tab-mods, Ctrl+Q, Ctrl+B stay deck keys
+    const deckCtx = promptMode || pendingRestore || showHelp; // deck's own prompts always take legacy bytes
+    if (p && p.kittyKeys && !deckOwned && !deckCtx) {
+      str = km[0]; // app speaks kitty protocol (e.g. claude) — pass the raw CSI-u event
+    } else if (p && p.modifyOtherKeys && (bits & 1) && !deckOwned && !deckCtx) {
+      str = `\x1b[27;${mods};${code}~`; // xterm modifyOtherKeys (e.g. opencode) — e.g. Shift+Enter = CSI 27;2;13~
+    } else {
+      const legacy = kittyToLegacy(code, bits);
+      if (legacy === null) return;
+      str = legacy;
+    }
+  }
+
+  // Help overlay dismisses on any key
+  if (showHelp) { showHelp = false; scheduleRender(); return; }
 
   // Ctrl+Q exit
   if (str === '\x11') {
@@ -538,23 +614,23 @@ function handleKeyInput(buf) {
     if (/^[sy\r\n]$/i.test(str)) {
       const count = restorePreviousSession(pendingRestore);
       pendingRestore = null;
-      statusBanner = ` Sesión anterior restaurada (${count} paneles).`;
+      statusBanner = ` Previous session restored (${count} panes).`;
       scheduleRender();
       return;
     }
     if (/^[n\x1b]$/i.test(str)) {
       pendingRestore = null;
       if (panes.size === 0) {
-        createPane({ role: 'Agente Principal', cwd: process.cwd(), group: 'isolated', autoAgy: true });
+        createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
-      statusBanner = ' Sesión iniciada desde cero con agy.';
+      statusBanner = ' Fresh session started with agy.';
       scheduleRender();
       return;
     }
     return;
   }
 
-  // Prompt input mode (F6 rename or F7 send)
+  // Prompt input mode (rename / send-to-peer)
   if (promptMode) {
     if (str === '\r' || str === '\n') {
       const val = promptMode.buffer.trim();
@@ -562,16 +638,16 @@ function handleKeyInput(buf) {
       if (val && target) {
         if (promptMode.kind === 'role') {
           target.role = val;
-          statusBanner = ` Rol actualizado: ${val}`;
+          statusBanner = ` Role updated: ${val}`;
         } else if (promptMode.kind === 'send') {
           const idx = val.indexOf(':');
           if (idx > 0) {
             const toTarget = val.slice(0, idx).trim();
             const text = val.slice(idx + 1).trim();
             const res = sendGroupMessage({ fromId: target.id, toTarget, text });
-            statusBanner = res.ok ? ` Enviado a ${res.to}` : ` ${res.error}`;
+            statusBanner = res.ok ? ` Sent to ${res.to}` : ` ${res.error}`;
           } else {
-            statusBanner = ' Formato: rol_destino:mensaje';
+            statusBanner = ' Format: target_role:message';
           }
         }
       }
@@ -585,41 +661,49 @@ function handleKeyInput(buf) {
     return;
   }
 
-  // Function keys
-  if (str === '\x1bOP') { // F1: +Terminal
-    const p = createPane({ role: `Terminal ${panes.size + 1}`, cwd: process.cwd(), group: 'isolated' });
-    focusedId = p.id;
-    return;
-  }
-  if (str === '\x1bOR') { // F3: +agy
-    const p = createPane({ role: `agy ${panes.size + 1}`, cwd: process.cwd(), group: 'isolated', autoAgy: true });
-    focusedId = p.id;
-    return;
-  }
-  if (str === '\x1bOS') { // F4: +agy --remote-control
-    const p = createPane({ role: `agy-RC ${panes.size + 1}`, cwd: process.cwd(), group: 'isolated', autoAgy: true, remoteControl: true });
-    focusedId = p.id;
-    return;
-  }
-  if (str === '\x1b[15~') { // F5: cycle group
-    const p = panes.get(focusedId);
-    if (p) {
-      const next = GROUP_ORDER[(GROUP_ORDER.indexOf(p.group) + 1) % GROUP_ORDER.length];
-      p.group = next;
-      statusBanner = ` [${p.role}] -> ${GROUPS[next].label}`;
-      scheduleRender();
+  // Prefix command mode (Ctrl+B, tmux-style): the next key picks the action
+  if (prefixArmed) {
+    prefixArmed = false;
+    const spawn = (role, opts = {}) => {
+      const p = createPane({ role, cwd: process.cwd(), group: 'isolated', ...opts });
+      focusedId = p.id;
+    };
+    const focused = panes.get(focusedId);
+    switch (str) {
+      case 't': spawn(`Terminal ${panes.size + 1}`); break;
+      case 'd': spawn(`devin ${panes.size + 1}`, { agent: 'devin' }); break;
+      case 'v': spawn(`devin-cloud ${panes.size + 1}`, { agent: 'devin-cloud' }); break;
+      case 'a': spawn(`agy ${panes.size + 1}`, { agent: 'agy' }); break;
+      case 'r': spawn(`agy-RC ${panes.size + 1}`, { agent: 'agy', remoteControl: true }); break;
+      case 'c': spawn(`claude ${panes.size + 1}`, { agent: 'claude' }); break;
+      case 'o': spawn(`opencode ${panes.size + 1}`, { agent: 'opencode' }); break;
+      case 'g':
+        if (focused) {
+          const next = GROUP_ORDER[(GROUP_ORDER.indexOf(focused.group) + 1) % GROUP_ORDER.length];
+          focused.group = next;
+          statusBanner = ` [${focused.role}] -> ${GROUPS[next].label}`;
+        }
+        break;
+      case 'n':
+        if (focusedId) promptMode = { kind: 'role', buffer: '', targetId: focusedId };
+        break;
+      case 'x':
+        if (focused) { clearTimeout(focused.idleTimer); focused.kill(); panes.delete(focused.id); saveSessionState(); events.emit('state'); }
+        break;
+      case 'q': cleanupAndExit(); return;
+      case '?': case 'h': showHelp = true; break;
+      case '\x02': if (focused) focused.write('\x02'); return; // Ctrl+B Ctrl+B sends a literal ^B
+      default: {
+        const jump = Array.from(panes.values()).find(pp => pp.num === Number(str));
+        if (jump) { focusedId = jump.id; jump.clearAlerts(); }
+        else if (str !== '\x1b') statusBanner = ' Unknown prefix command (Ctrl+B ? for help)';
+        break;
+      }
     }
+    scheduleRender();
     return;
   }
-  if (str === '\x1b[17~') { // F6: rename role
-    if (focusedId) { promptMode = { kind: 'role', buffer: '', targetId: focusedId }; scheduleRender(); }
-    return;
-  }
-  if (str === '\x1b[18~') { // F7: close pane
-    const p = panes.get(focusedId);
-    if (p) { clearTimeout(p.idleTimer); p.kill(); panes.delete(p.id); saveSessionState(); events.emit('state'); }
-    return;
-  }
+  if (str === '\x02') { prefixArmed = true; scheduleRender(); return; }
   if (str === '\t' || str === '\x1b\t' || str === '\x1b[Z') { // Tab / Alt+Tab / Shift+Tab: switch focus
     const keys = Array.from(panes.keys());
     if (keys.length > 1) {
@@ -651,7 +735,7 @@ function handleKeyInput(buf) {
 
 function cleanupAndExit() {
   saveSessionState();
-  process.stdout.write('\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l');
+  process.stdout.write('\x1b[<u\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l');
   for (const p of panes.values()) p.kill();
   process.exit(0);
 }
@@ -661,7 +745,7 @@ async function main() {
   await startServer(undefined, { noDefaultPane: Boolean(pendingRestore) });
   if (pendingRestore) {
     const names = pendingRestore.panes.map(p => p.role).slice(0, 3).join(', ');
-    notifyWindows('/deck · Sesión anterior encontrada', `¿Quieres restaurar ${pendingRestore.panes.length} paneles (${names})? Presiona [S] en /deck.`);
+    notifyDesktop('/deck · Previous session found', `Restore ${pendingRestore.panes.length} panes (${names})? Press [S] in /deck.`);
   }
   setInterval(saveSessionState, 15000).unref();
   setInterval(scheduleRender, 5000).unref();
@@ -671,7 +755,8 @@ async function main() {
   process.stdin.resume();
   process.stdin.on('data', handleKeyInput);
   // Enable alt-screen and SGR button-event mouse tracking AFTER setRawMode(true) so libuv doesn't reset console flags on Windows
-  process.stdout.write('\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h');
+  // Also push kitty keyboard protocol flag 0b1 so Ctrl+digit arrives as distinguishable CSI-u sequences
+  process.stdout.write('\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>1u');
   setTimeout(() => process.stdout.write('\x1b[?1000h\x1b[?1002h\x1b[?1006h'), 300);
   process.stdout.on('resize', scheduleRender);
   process.on('SIGINT', cleanupAndExit);
