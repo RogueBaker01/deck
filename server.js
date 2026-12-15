@@ -1154,7 +1154,7 @@ function startServer(port = PORT, opts = {}) {
   return new Promise((resolve) => {
     server.listen(port, '127.0.0.1', () => {
       if (panes.size === 0 && !opts.noDefaultPane && process.env.DECK_NO_DEFAULT_PANE !== '1') {
-        createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'devin' });
+        createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
       resolve(server);
     });

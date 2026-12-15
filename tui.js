@@ -621,9 +621,9 @@ function handleKeyInput(buf) {
     if (/^[n\x1b]$/i.test(str)) {
       pendingRestore = null;
       if (panes.size === 0) {
-        createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'devin' });
+        createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
-      statusBanner = ' Fresh session started with devin.';
+      statusBanner = ' Fresh session started with agy.';
       scheduleRender();
       return;
     }
