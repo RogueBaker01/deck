@@ -34,7 +34,7 @@ Agent type gets auto-detected from PTY output, so if you run `claude` by hand in
 - **Grid + sidebar.** Up to 4 visible panes, cards on the left with role, group, status (`Running`/`Waiting`/`Done`), last output line, agent badge, git branch.
 - **It pings you.** Green pulsing border + desktop notification (`ai-notify`) when an agent finishes; blue border when it's waiting for confirmation. Mouse wheel scrolls each pane's history.
 - **Isolated by default.** Panes can't talk to each other until you put them in a color group (A–D). Then `deck send <role> "msg"` types a message straight into the other pane's PTY — or queues it while it's busy — so agents in a group can coordinate on their own.
-- **Sessions survive restarts — per workspace.** State goes to `.deck-state.json`, which keeps a registry of sessions keyed by the folder where you ran `deck open`. On reopen you get a searchable picker panel (top-right): type to filter, `↑↓` to select, `⏎` resumes that workspace's panes, or pick `+ New session` / `esc` to start fresh. Working in a different folder never clobbers another folder's session. It even finds each agent's session id (claude's `.jsonl` files, devin's transcripts, opencode's sqlite db, agy's brain dir) and resumes with the right flag.
+- **Sessions survive restarts — per workspace.** State goes to `.deck-state.json`, which keeps a registry of sessions keyed by the folder where you ran `deck open`. On reopen you get a searchable picker panel (top-right): type to filter, `↑↓` to select, `⏎` resumes that workspace's panes, or pick `+ New session` / `esc` to start fresh. Sessions whose workspace already has a deck running are tagged `· open` so you don't open two on the same folder. Working in a different folder never clobbers another folder's session. It even finds each agent's session id (claude's `.jsonl` files, devin's transcripts, opencode's sqlite db, agy's brain dir) and resumes with the right flag.
 
 ## Setup
 
@@ -76,7 +76,7 @@ Panes get `DECK_PORT`, `DECK_PANE_ID`, `DECK_ROLE` and `DECK_GROUP` in their env
 
 | Command | What it does |
 |---|---|
-| `deck open [--tab] [--new]` | Open the TUI; focuses the running one, `--new` starts a second instance on a free port |
+| `deck open [--tab] [--new]` / `deck [--new]` | Open the TUI; focuses the running one, `--new` starts a second instance on a free port |
 | `deck list` | All panes: agent, group, status, cwd |
 | `deck peers` | Just the panes in your group |
 | `deck spawn [role] [opts]` | New pane — `--role`, `--group A..D`, `--cwd`, agent flags, `--prompt "..."` |

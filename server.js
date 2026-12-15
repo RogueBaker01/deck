@@ -32,7 +32,42 @@ const QUOTA_FILE = path.join(__dirname, '.deck-quota.json');
 const MAX_SAVED_WORKSPACES = 25;
 
 function stateFile() { return process.env.DECK_STATE_FILE || path.join(__dirname, '.deck-state.json'); }
+function instancesFile() { return process.env.DECK_INSTANCES_FILE || path.join(__dirname, '.deck-instances.json'); }
 function workspaceKey() { return process.env.DECK_WORKSPACE || process.cwd(); }
+
+function listRunningInstances() {
+  try {
+    if (!fs.existsSync(instancesFile())) return [];
+    const data = JSON.parse(fs.readFileSync(instancesFile(), 'utf8'));
+    const list = Array.isArray(data.instances) ? data.instances : [];
+    const alive = list.filter(i => {
+      if (!i || typeof i.pid !== 'number') return false;
+      if (i.pid === process.pid) return true; // self is alive
+      try { process.kill(i.pid, 0); return true; } catch { return false; }
+    });
+    if (alive.length !== list.length) {
+      try { fs.writeFileSync(instancesFile(), JSON.stringify({ instances: alive }, null, 2)); } catch {}
+    }
+    return alive;
+  } catch {
+    return [];
+  }
+}
+
+function registerInstance() {
+  try {
+    const instances = listRunningInstances().filter(i => i.pid !== process.pid);
+    instances.push({ pid: process.pid, port: PORT, workspace: workspaceKey(), startedAt: Date.now() });
+    fs.writeFileSync(instancesFile(), JSON.stringify({ instances }, null, 2));
+  } catch {}
+}
+
+function unregisterInstance() {
+  try {
+    const instances = listRunningInstances().filter(i => i.pid !== process.pid);
+    fs.writeFileSync(instancesFile(), JSON.stringify({ instances }, null, 2));
+  } catch {}
+}
 
 const GROUPS = {
   isolated: { id: 'isolated', label: 'Isolated', color: '#52525b' },
@@ -1214,4 +1249,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };

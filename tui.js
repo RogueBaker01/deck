@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
 const path = require('path');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -223,6 +223,7 @@ function sessionPickerPanel(cols) {
   };
   const q = sessionSearch.toLowerCase();
   const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
+  const openByWs = new Map(listRunningInstances().map(i => [i.workspace, i.port]));
   const items = [{ text: '+ New session', sel: sessionPickIndex === 0 }];
   filtered.forEach((s, i) => {
     const counts = {};
@@ -231,12 +232,15 @@ function sessionPickerPanel(cols) {
     const cur = s.workspace === process.cwd() ? '*' : ' ';
     const name = (path.basename(s.workspace) || s.workspace).slice(0, 15).padEnd(15);
     const ageStr = age(s.savedAt).padStart(4);
-    items.push({ text: `${cur} ${name} ${String(s.panes.length).padStart(2)}p ${agents} ${ageStr}`, sel: sessionPickIndex === i + 1, s });
+    const openTag = openByWs.has(s.workspace) ? fg(RGB.green, '· open') : '';
+    items.push({ text: `${cur} ${name} ${String(s.panes.length).padStart(2)}p ${agents} ${ageStr} ${openTag}`, sel: sessionPickIndex === i + 1, s });
   });
   const selSess = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
   const home = process.env.HOME || '';
+  const openPort = selSess ? openByWs.get(selSess.workspace) : null;
   const detail = selSess
     ? [selSess.workspace.replace(home, '~'), selSess.panes.map(p => p.role).slice(0, 4).join(' · ')]
+        .concat(openPort ? [`already open on :${openPort} — switch to its tab instead?`] : [])
     : ['Start with a fresh Main Agent pane'];
   const footer = '↑↓ select · ⏎ resume · esc new';
   const innerW = Math.min(
@@ -816,6 +820,7 @@ function handleKeyInput(buf) {
 
 function cleanupAndExit() {
   saveSessionState();
+  unregisterInstance();
   process.stdout.write('\x1b[<u\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l');
   for (const p of panes.values()) p.kill();
   process.exit(0);
@@ -825,6 +830,7 @@ async function main() {
   const saved = listSavedSessions();
   pendingRestores = saved.length ? saved : null;
   await startServer(undefined, { noDefaultPane: Boolean(pendingRestores) });
+  registerInstance();
   if (pendingRestores) {
     const s = pendingRestores[0];
     const names = s.panes.map(p => p.role).slice(0, 3).join(', ');
@@ -846,6 +852,7 @@ async function main() {
   process.on('SIGHUP', cleanupAndExit);
   process.on('SIGTERM', cleanupAndExit);
   process.on('exit', saveSessionState);
+  process.on('exit', unregisterInstance);
   render();
 }
 

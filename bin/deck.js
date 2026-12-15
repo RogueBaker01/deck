@@ -153,7 +153,7 @@ async function main() {
   const cmd = args[0] || 'open';
   const ep = persistAgyQuotaEndpoint();
 
-  if (cmd === 'open' || cmd === 'tui' || cmd === 'ui') {
+  if (cmd === 'open' || cmd === 'tui' || cmd === 'ui' || cmd.startsWith('--')) {
     const up = await isDaemonUp();
     if (up && ep) {
       apiRequest('POST', '/api/quota-endpoint', ep).catch(() => {});

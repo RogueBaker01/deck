@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 process.env.DECK_NO_DEFAULT_PANE = '1';
 process.env.DECK_NO_STATE = '1';
-const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore } = require('./server');
+const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore, listRunningInstances, registerInstance, unregisterInstance } = require('./server');
 
 // 1. Default isolation check
 const pUsb = createPane({ role: 'Resetear USB', group: 'isolated' });
@@ -210,6 +210,20 @@ fs.rmSync(statePath);
 assert.deepStrictEqual(listSavedSessions(), []);
 fs.writeFileSync(statePath, 'not json{');
 assert.deepStrictEqual(listSavedSessions(), []);
+
+// 8d. Instance registry tracks running decks and prunes dead pids
+process.env.DECK_INSTANCES_FILE = path.join(tmpStateDir, 'instances.json');
+registerInstance();
+let inst = listRunningInstances();
+assert.strictEqual(inst.length, 1, 'self registers');
+assert.strictEqual(inst[0].pid, process.pid);
+const instData = JSON.parse(fs.readFileSync(process.env.DECK_INSTANCES_FILE, 'utf8'));
+instData.instances.push({ pid: 99999999, port: 9999, workspace: '/tmp/dead' });
+fs.writeFileSync(process.env.DECK_INSTANCES_FILE, JSON.stringify(instData));
+assert.strictEqual(listRunningInstances().length, 1, 'dead pid is pruned');
+unregisterInstance();
+assert.deepStrictEqual(listRunningInstances(), [], 'unregister removes self');
+delete process.env.DECK_INSTANCES_FILE;
 
 process.env.DECK_NO_STATE = '1';
 delete process.env.DECK_STATE_FILE;
