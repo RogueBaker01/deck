@@ -21,15 +21,22 @@ const BRAIN_DIRS = [
   path.join(AGY_DIR, 'brain'),
   path.join(os.homedir(), '.gemini', 'antigravity', 'brain')
 ];
+const DEVIN_TRANSCRIPTS_DIR = path.join(os.homedir(), '.local', 'share', 'devin', 'cli', 'transcripts');
+const DEVIN_OSC_RE = /\](?:0|30);devin:/i;
+const DEVIN_CLOUD_URL_RE = /app\.devin\.ai\/sessions\/([A-Za-z0-9-]+)/i;
+const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
+const CLAUDE_RE = /code\.claude\.com|claude code/i;
+const OPENCODE_DB = path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
+const OPENCODE_RE = /\bopencode\b/i;
 const STATE_FILE = path.join(__dirname, '.deck-state.json');
 const QUOTA_FILE = path.join(__dirname, '.deck-quota.json');
 
 const GROUPS = {
-  isolated: { id: 'isolated', label: 'Aislado', color: '#52525b' },
-  A: { id: 'A', label: 'Grupo A', color: '#10b981' },
-  B: { id: 'B', label: 'Grupo B', color: '#f59e0b' },
-  C: { id: 'C', label: 'Grupo C', color: '#a855f7' },
-  D: { id: 'D', label: 'Grupo D', color: '#f43f5e' }
+  isolated: { id: 'isolated', label: 'Isolated', color: '#52525b' },
+  A: { id: 'A', label: 'Group A', color: '#10b981' },
+  B: { id: 'B', label: 'Group B', color: '#f59e0b' },
+  C: { id: 'C', label: 'Group C', color: '#a855f7' },
+  D: { id: 'D', label: 'Group D', color: '#f43f5e' }
 };
 
 const panes = new Map();
@@ -63,6 +70,13 @@ function detectAttention(cleanText) {
   const last = lines[lines.length - 1];
   const waits = /(\[y\/n\]|\(y\/n\)|yes\/no|confirm|allow|approve|waiting for|press enter|\?\s*$|>\s*$)/i.test(last);
   return { lastLine: last.slice(0, 140), needsAttention: waits };
+}
+
+function isShellPromptLine(line) {
+  if (process.platform === 'win32') return /^[A-Z]:\\.*>$/i.test(line);
+  // POSIX bare prompts: "[user@host ~]$", "user@host:~$", "[~]>", "dir ❯", etc.
+  // A bare ">" is NOT excluded so agy-style input prompts still flag attention.
+  return /[\$#%❯»›]\s*$/.test(line) || /^[\w@:.\-\/\[\]()~ ]+>\s*$/.test(line);
 }
 
 function scanAntigravitySubagents() {
@@ -109,7 +123,7 @@ function formatCompactTokens(n) {
 
 function formatModelName(rawModel) {
   const id = String(rawModel || '').trim();
-  if (!id) return { label: 'Desconocido', family: 'other' };
+  if (!id) return { label: 'Unknown', family: 'other' };
   const tierMap = { low: 'L', medium: 'M', high: 'H', xhigh: 'XH' };
   let family = 'other';
   if (/hydrogen/i.test(id)) family = 'hydrogen';
@@ -280,7 +294,7 @@ function summarizeQuotaPayload(payload) {
     const q = c.quotaInfo;
     if (!q || typeof q.remainingFraction !== 'number') continue;
     const label = String(c.label || '');
-    let groupName = 'Otros';
+    let groupName = 'Other';
     let family = 'other';
     if (/^Gemini 4|^Gemini [\d.]+ Flash|^Orchestrator/i.test(label)) {
       groupName = 'Gemini 4 / Flash';
@@ -289,7 +303,7 @@ function summarizeQuotaPayload(payload) {
       groupName = 'Claude / GPT';
       family = 'claude';
     } else {
-      groupName = label.split('(')[0].trim().slice(0, 18) || 'Otros';
+      groupName = label.split('(')[0].trim().slice(0, 18) || 'Other';
     }
     const existing = buckets.get(groupName);
     if (!existing || q.remainingFraction < existing.remainingFraction) {
@@ -399,32 +413,49 @@ function escapeXml(s) {
     .replace(/'/g, '&apos;');
 }
 
+const IS_WIN = process.platform === 'win32';
+
 const AGY_LOGO_PATH = path.join(
   process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
   'Programs', 'Antigravity IDE', 'resources', 'app', 'extensions', 'agy', 'img', 'logo.png'
 );
 
 const NOTIFY_SCRIPT = path.join(__dirname, 'notify.ps1');
+const AI_NOTIFY = process.env.DECK_NOTIFY_BIN || 'ai-notify';
 
-function notifyWindows(summary, message, kind = 'done') {
+function notifyDesktop(summary, message, kind = 'done') {
   if (process.env.DECK_NO_NOTIFY === '1') return;
-  const safeSummary = String(summary || 'Tarea finalizada').slice(0, 80);
+  const safeSummary = String(summary || 'Task finished').slice(0, 80);
   const safeMsg = String(message || '').slice(0, 140);
-  const logoArg = fs.existsSync(AGY_LOGO_PATH) ? AGY_LOGO_PATH : '';
   try {
-    spawn('powershell.exe', [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-      '-File', NOTIFY_SCRIPT,
-      '-Title', 'Antigravity',
-      '-Summary', safeSummary,
-      '-Detail', safeMsg,
-      '-LogoPath', logoArg,
-      '-Kind', kind === 'waiting' ? 'waiting' : 'done'
-    ], {
+    if (IS_WIN) {
+      const logoArg = fs.existsSync(AGY_LOGO_PATH) ? AGY_LOGO_PATH : '';
+      spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+        '-File', NOTIFY_SCRIPT,
+        '-Title', 'Antigravity',
+        '-Summary', safeSummary,
+        '-Detail', safeMsg,
+        '-LogoPath', logoArg,
+        '-Kind', kind === 'waiting' ? 'waiting' : 'done'
+      ], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      }).unref();
+      return;
+    }
+    const cp = spawn(AI_NOTIFY, ['deck', 'notification'], {
       detached: true,
-      stdio: 'ignore',
-      windowsHide: true
-    }).unref();
+      stdio: ['pipe', 'ignore', 'ignore']
+    });
+    cp.on('error', () => {});
+    cp.stdin.end(JSON.stringify({
+      cwd: process.cwd(),
+      title: safeSummary,
+      message: safeMsg
+    }));
+    cp.unref();
   } catch {}
 }
 
@@ -442,6 +473,7 @@ function serializePane(p) {
     attention: p.attention,
     done: Boolean(p.done),
     remoteControl: p.remoteControl,
+    agent: p.agent || 'shell',
     lastLine: p.lastLine,
     subagents: p.subagents,
     queueLength: p.queue.length,
@@ -457,11 +489,10 @@ function broadcast(msg) {
   }
 }
 
-function detectPaneConversationId(pane) {
-  if (pane.conversationId) return pane.conversationId;
+function detectAgySessionId(pane) {
   const brainDir = path.join(AGY_DIR, 'brain');
   if (!fs.existsSync(brainDir)) return null;
-  const used = new Set(Array.from(panes.values()).map(p => p.conversationId).filter(Boolean));
+  const used = usedSessionIds('agy');
   try {
     const candidates = fs.readdirSync(brainDir, { withFileTypes: true })
       .filter(d => d.isDirectory() && !used.has(d.name))
@@ -475,11 +506,112 @@ function detectPaneConversationId(pane) {
       })
       .filter(c => c.mtime >= pane.createdAt - 2000)
       .sort((a, b) => b.mtime - a.mtime);
-    if (candidates.length) {
-      pane.conversationId = candidates[0].id;
-      return pane.conversationId;
+    if (candidates.length) return candidates[0].id;
+  } catch {}
+  return null;
+}
+
+function detectDevinSessionId(pane) {
+  if (!fs.existsSync(DEVIN_TRANSCRIPTS_DIR)) return null;
+  const used = usedSessionIds('devin');
+  try {
+    const candidates = fs.readdirSync(DEVIN_TRANSCRIPTS_DIR)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        let mtime = 0;
+        try { mtime = fs.statSync(path.join(DEVIN_TRANSCRIPTS_DIR, f)).mtimeMs; } catch {}
+        return { id: f.slice(0, -5), mtime };
+      })
+      .filter(c => c.mtime >= pane.createdAt - 2000 && !used.has(c.id))
+      .sort((a, b) => b.mtime - a.mtime);
+    if (candidates.length) return candidates[0].id;
+  } catch {}
+  return null;
+}
+
+function detectClaudeSessionId(pane) {
+  const projDir = path.join(CLAUDE_PROJECTS_DIR, pane.cwd.replace(/\//g, '-'));
+  if (!fs.existsSync(projDir)) return null;
+  const used = usedSessionIds('claude');
+  try {
+    const candidates = fs.readdirSync(projDir)
+      .filter(f => f.endsWith('.jsonl'))
+      .map(f => {
+        let mtime = 0;
+        try { mtime = fs.statSync(path.join(projDir, f)).mtimeMs; } catch {}
+        return { id: f.slice(0, -6), mtime };
+      })
+      .filter(c => c.mtime >= pane.createdAt - 2000 && !used.has(c.id))
+      .sort((a, b) => b.mtime - a.mtime);
+    if (candidates.length) return candidates[0].id;
+  } catch {}
+  return null;
+}
+
+function detectDevinCloudSessionId(pane) {
+  const matches = pane.buffer.match(/app\.devin\.ai\/sessions\/[A-Za-z0-9-]+/gi);
+  return matches ? matches[matches.length - 1].split('/').pop() : null;
+}
+
+function detectOpencodeSessionId(pane) {
+  if (!fs.existsSync(OPENCODE_DB)) return null;
+  const used = usedSessionIds('opencode');
+  try {
+    const dir = pane.cwd.replace(/'/g, "''");
+    const out = execSync(
+      `sqlite3 "file:${OPENCODE_DB}?mode=ro" "SELECT id FROM session WHERE directory = '${dir}' AND time_updated >= ${pane.createdAt - 2000} ORDER BY time_updated DESC LIMIT 5"`,
+      { timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
+    ).toString().trim();
+    for (const id of out.split('\n').map(s => s.trim()).filter(Boolean)) {
+      if (!used.has(id)) return id;
     }
   } catch {}
+  return null;
+}
+
+function usedSessionIds(agentName) {
+  return new Set(Array.from(panes.values())
+    .filter(p => p.agent === agentName && p.sessionId)
+    .map(p => p.sessionId));
+}
+
+const AGENTS = {
+  agy: {
+    label: 'agy',
+    detect: (raw, clean) => /Antigravity CLI/i.test(clean),
+    sessionId: detectAgySessionId,
+    startCmd: (pane, opts) => `agy${opts.sessionId ? ` --conversation ${opts.sessionId}` : (opts.continueSession ? ' --continue' : '')}${pane.remoteControl ? ' --remote-control' : ''}`
+  },
+  devin: {
+    label: 'devin',
+    detect: (raw) => DEVIN_OSC_RE.test(raw),
+    sessionId: detectDevinSessionId,
+    startCmd: (pane, opts) => `devin${opts.sessionId ? ` --resume ${opts.sessionId}` : (opts.continueSession ? ' --continue' : '')}`
+  },
+  'devin-cloud': {
+    label: 'devin-cloud',
+    detect: (raw) => DEVIN_CLOUD_URL_RE.test(raw),
+    sessionId: detectDevinCloudSessionId,
+    startCmd: (pane, opts) => `devin --cloud${opts.sessionId ? ` -r ${opts.sessionId}` : (opts.continueSession ? ' -r' : '')}`
+  },
+  claude: {
+    label: 'claude',
+    detect: (raw) => CLAUDE_RE.test(raw),
+    sessionId: detectClaudeSessionId,
+    startCmd: (pane, opts) => `claude${opts.sessionId ? ` --resume ${opts.sessionId}` : (opts.continueSession ? ' --continue' : '')}`
+  },
+  opencode: {
+    label: 'opencode',
+    detect: (raw) => OPENCODE_RE.test(raw),
+    sessionId: detectOpencodeSessionId,
+    startCmd: (pane, opts) => `opencode${opts.sessionId ? ` --session ${opts.sessionId}` : (opts.continueSession ? ' --continue' : '')}`
+  }
+};
+
+function detectAgentFromBuffer(buffer) {
+  for (const [name, def] of Object.entries(AGENTS)) {
+    try { if (def.detect(buffer, buffer)) return name; } catch {}
+  }
   return null;
 }
 
@@ -487,15 +619,15 @@ function saveSessionState() {
   if (process.env.DECK_NO_STATE === '1') return;
   try {
     const snapshot = Array.from(panes.values()).map(p => {
-      const wasAgy = Boolean(p.wasAgy || p.remoteControl || /Antigravity CLI/i.test(p.buffer));
-      if (wasAgy && !p.conversationId) detectPaneConversationId(p);
+      const agent = p.agent || detectAgentFromBuffer(p.buffer);
+      if (agent && !p.sessionId) p.sessionId = AGENTS[agent].sessionId(p);
       return {
         role: p.role,
         cwd: p.cwd,
         group: p.group,
         remoteControl: Boolean(p.remoteControl),
-        wasAgy,
-        conversationId: p.conversationId || null
+        agent,
+        sessionId: p.sessionId || null
       };
     });
     if (snapshot.length > 0) {
@@ -521,19 +653,22 @@ function restorePreviousSession(saved) {
     existing.kill();
     panes.delete(existing.id);
   }
-  let usedContinue = false;
+  const usedContinue = new Set();
   for (const item of saved.panes) {
-    const hasId = Boolean(item.conversationId);
-    const shouldContinue = Boolean(item.wasAgy && !hasId && !usedContinue);
-    if (shouldContinue) usedContinue = true;
+    // Accept both the current schema (agent/sessionId) and the legacy one (wasAgy/conversationId/wasDevin/devinSessionId)
+    const agent = item.agent && AGENTS[item.agent] ? item.agent
+      : (item.wasDevin ? 'devin' : (item.wasAgy || item.remoteControl ? 'agy' : null));
+    const sessionId = item.sessionId || item.devinSessionId || item.conversationId || null;
+    const shouldContinue = Boolean(agent && !sessionId && !usedContinue.has(agent));
+    if (shouldContinue) usedContinue.add(agent);
     createPane({
       role: item.role,
       cwd: item.cwd,
       group: item.group || 'isolated',
       remoteControl: Boolean(item.remoteControl),
-      autoAgy: Boolean(item.wasAgy),
-      continueAgy: shouldContinue,
-      conversationId: item.conversationId || null,
+      agent,
+      sessionId,
+      continueSession: shouldContinue,
       skipSave: true
     });
   }
@@ -581,14 +716,14 @@ function findPane(target) {
 const DECK_CLI = path.join(__dirname, 'bin', 'deck.js');
 
 function formatDeckMessage(receiver, fromName, text, opts = {}) {
-  const isAgy = Boolean(receiver.wasAgy || receiver.remoteControl || /Antigravity CLI/i.test(receiver.buffer));
+  const isAgent = Boolean(receiver.agent || receiver.remoteControl || detectAgentFromBuffer(receiver.buffer));
   const grp = GROUPS[receiver.group]?.label || receiver.group;
-  if (isAgy) {
+  if (isAgent) {
     const canReply = !opts.reply && fromName && fromName !== 'deck';
     const replyHint = canReply
-      ? ` [Al terminar, confirma o responde ejecutando: node "${DECK_CLI}" send "${fromName}" "<tu respuesta o confirmación>" --reply]`
+      ? ` [When done, confirm or reply by running: node "${DECK_CLI}" send "${fromName}" "<your reply or confirmation>" --reply]`
       : '';
-    return `[DECK de ${fromName} (${grp})]: ${text}${replyHint}`;
+    return `[DECK from ${fromName} (${grp})]: ${text}${replyHint}`;
   }
   return `# [DECK MSG from ${fromName} (${grp})]: ${text}`;
 }
@@ -608,11 +743,13 @@ function createPane(opts = {}) {
   const num = nextNum++;
   const id = `pane-${num}`;
   const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : process.cwd();
-  const role = opts.role || path.basename(cwd) || `Agente ${num}`;
+  const role = opts.role || path.basename(cwd) || `Agent ${num}`;
   const group = GROUPS[opts.group] ? opts.group : 'isolated';
   const remoteControl = Boolean(opts.remoteControl);
-  const shell = process.env.COMSPEC || 'powershell.exe';
-  const usePowershell = true;
+  const shell = IS_WIN
+    ? (process.env.COMSPEC || 'powershell.exe')
+    : (process.env.DECK_SHELL || process.env.SHELL || '/bin/bash');
+  const shellArgs = IS_WIN ? ['-NoLogo'] : ['-i'];
 
   const env = {
     ...process.env,
@@ -638,12 +775,15 @@ function createPane(opts = {}) {
     outputBytes: 0,
     notified: false,
     remoteControl,
-    wasAgy: Boolean(opts.autoAgy || remoteControl),
-    conversationId: opts.conversationId || null,
-    lastLine: 'Iniciando terminal...',
+    agent: AGENTS[opts.agent] ? opts.agent
+      : (opts.autoDevin ? 'devin' : (opts.autoAgy || remoteControl ? 'agy' : null)),
+    sessionId: opts.sessionId || opts.devinSessionId || opts.conversationId || null,
+    lastLine: 'Starting terminal...',
     subagents: Array.isArray(opts.subagents) ? opts.subagents : [],
     buffer: '',
     queue: [],
+    kittyKeys: false,      // inner app pushed kitty keyboard protocol (\x1b[>Nu) — forward CSI-u input raw
+    modifyOtherKeys: 0,    // inner app pushed xterm modifyOtherKeys (\x1b[>4;Nm) — encode as CSI 27;mod;key~
     createdAt: Date.now(),
     proc: null,
     idleTimer: null,
@@ -669,11 +809,11 @@ function createPane(opts = {}) {
   let startupCmd = null;
   if (opts.cmd) {
     startupCmd = opts.cmd;
-  } else if (opts.autoAgy) {
-    const convFlag = opts.conversationId
-      ? ` --conversation ${opts.conversationId}`
-      : (opts.continueAgy ? ' --continue' : '');
-    startupCmd = `agy${convFlag}${remoteControl ? ' --remote-control' : ''}`;
+  } else if (pane.agent) {
+    startupCmd = AGENTS[pane.agent].startCmd(pane, {
+      sessionId: pane.sessionId,
+      continueSession: opts.continueSession
+    });
   }
 
   let startupSent = false;
@@ -700,20 +840,34 @@ function createPane(opts = {}) {
       pane.status = 'Running';
     }
     pane.done = false;
-    if (!pane.wasAgy && /Antigravity CLI/i.test(clean)) pane.wasAgy = true;
-    if (startupCmd && !startupSent && /PS [^\r\n]*>\s*$/.test(clean)) {
+    if (!pane.agent) {
+      const detected = detectAgentFromBuffer(raw);
+      if (detected) pane.agent = detected;
+    } else if (pane.agent === 'devin' && DEVIN_CLOUD_URL_RE.test(raw)) {
+      pane.agent = 'devin-cloud';
+    }
+    // Keyboard-protocol modes the pane's app opted into (e.g. claude pushes >5u, opencode pushes >4;1m).
+    // Apps often emit <u (pop) then >Nu (push) in the same chunk — last writer wins.
+    let m, lastKeySeq, lastMok;
+    const keySeqRe = /\x1b\[(>\d+u|<u)/g;
+    while ((m = keySeqRe.exec(raw))) lastKeySeq = m[1];
+    if (lastKeySeq) pane.kittyKeys = lastKeySeq.startsWith('>');
+    const mokRe = /\x1b\[>4;(\d+)m/g;
+    while ((m = mokRe.exec(raw))) lastMok = +m[1];
+    if (lastMok !== undefined) pane.modifyOtherKeys = lastMok;
+    if (startupCmd && !startupSent && (IS_WIN ? /PS [^\r\n]*>\s*$/ : /[\$#%❯»›]\s*$/).test(clean)) {
       setTimeout(sendStartupCmd, 80);
     }
     const det = detectAttention(clean);
     if (det && det.lastLine) {
       pane.lastLine = det.lastLine;
-      if (det.needsAttention && !/^[A-Z]:\\.*>$/i.test(det.lastLine)) {
+      if (det.needsAttention && !isShellPromptLine(det.lastLine)) {
         pane.attention = true;
         pane.status = 'Waiting';
         if (!pane.notified) {
           pane.notified = true;
           events.emit('alert', { id: pane.id, kind: 'waiting' });
-          notifyWindows(`${pane.role} (${GROUPS[pane.group]?.label || 'Aislado'}) espera confirmación`, pane.lastLine, 'waiting');
+          notifyDesktop(`${pane.role} (${GROUPS[pane.group]?.label || 'Isolated'}) is waiting for confirmation`, pane.lastLine, 'waiting');
         }
       }
     }
@@ -732,7 +886,7 @@ function createPane(opts = {}) {
       if (completedCommand && !pane.notified) {
         pane.notified = true;
         events.emit('alert', { id: pane.id, kind: 'done' });
-        notifyWindows(`${pane.role} (${GROUPS[pane.group]?.label || 'Aislado'}) terminó la tarea`, pane.lastLine || 'CLI listo para revisar', 'done');
+        notifyDesktop(`${pane.role} (${GROUPS[pane.group]?.label || 'Isolated'}) finished its task`, pane.lastLine || 'CLI ready for review', 'done');
       }
       flushQueue(pane);
       broadcastState();
@@ -743,7 +897,7 @@ function createPane(opts = {}) {
   };
 
   if (pty) {
-    const ptyProc = pty.spawn('powershell.exe', ['-NoLogo'], {
+    const ptyProc = pty.spawn(shell, shellArgs, {
       name: 'xterm-256color',
       cols: opts.cols || 100,
       rows: opts.rows || 28,
@@ -762,11 +916,13 @@ function createPane(opts = {}) {
     ptyProc.onExit(() => {
       pane.status = 'Stopped';
       pane.attention = true;
-      pane.lastLine = 'Proceso terminado';
+      pane.lastLine = 'Process exited';
       broadcastState();
     });
   } else {
-    const cp = spawn('powershell.exe', ['-NoLogo', '-NoExit', '-Command', '-'], { cwd, env, stdio: 'pipe' });
+    const cp = IS_WIN
+      ? spawn(shell, ['-NoLogo', '-NoExit', '-Command', '-'], { cwd, env, stdio: 'pipe' })
+      : spawn(shell, ['-i'], { cwd, env, stdio: 'pipe' });
     pane.proc = cp;
     pane.write = (d) => cp.stdin.write(d);
     pane.kill = () => cp.kill();
@@ -798,20 +954,20 @@ function createPane(opts = {}) {
 function sendGroupMessage({ fromId, toTarget, text, force = false, reply = false }) {
   const sender = findPane(fromId);
   const receiver = findPane(toTarget);
-  if (!receiver) return { ok: false, error: `No existe el panel o rol "${toTarget}"` };
+  if (!receiver) return { ok: false, error: `Pane or role "${toTarget}" does not exist` };
   if (sender && receiver.id === sender.id) {
-    return { ok: false, error: `Bloqueado: "${sender.role}" no puede enviarse un mensaje a sí mismo.` };
+    return { ok: false, error: `Blocked: "${sender.role}" cannot send a message to itself.` };
   }
 
   if (!force) {
-    if (!sender) return { ok: false, error: 'Remitente no identificado' };
+    if (!sender) return { ok: false, error: 'Sender not identified' };
     if (sender.group === 'isolated' || receiver.group === 'isolated') {
-      return { ok: false, error: 'Bloqueado: Uno o ambos paneles están en modo Aislado.' };
+      return { ok: false, error: 'Blocked: One or both panes are in Isolated mode.' };
     }
     if (sender.group !== receiver.group) {
       return {
         ok: false,
-        error: `Bloqueado: "${sender.role}" (${GROUPS[sender.group].label}) y "${receiver.role}" (${GROUPS[receiver.group].label}) no están en el mismo grupo.`
+        error: `Blocked: "${sender.role}" (${GROUPS[sender.group].label}) and "${receiver.role}" (${GROUPS[receiver.group].label}) are not in the same group.`
       };
     }
   }
@@ -822,7 +978,7 @@ function sendGroupMessage({ fromId, toTarget, text, force = false, reply = false
   if (commLog.length > 12) commLog.shift();
 
   receiver.attention = true;
-  receiver.lastLine = `Mensaje de ${fromName}: ${text.slice(0, 80)}`;
+  receiver.lastLine = `Message from ${fromName}: ${text.slice(0, 80)}`;
 
   if (isQueued) {
     receiver.queue.push({ from: fromName, text, reply: Boolean(reply), at: Date.now() });
@@ -998,7 +1154,7 @@ function startServer(port = PORT, opts = {}) {
   return new Promise((resolve) => {
     server.listen(port, '127.0.0.1', () => {
       if (panes.size === 0 && !opts.noDefaultPane && process.env.DECK_NO_DEFAULT_PANE !== '1') {
-        createPane({ role: 'Agente Principal', cwd: process.cwd(), group: 'isolated', autoAgy: true });
+        createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
       resolve(server);
     });
@@ -1011,4 +1167,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyWindows, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };

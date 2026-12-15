@@ -48,6 +48,44 @@ async function isDaemonUp() {
   }
 }
 
+function hasBinary(name) {
+  try {
+    execFileSync('sh', ['-c', `command -v ${name}`], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function terminalSpawnArgs(term, tuiPath) {
+  const node = process.execPath;
+  const name = path.basename(term);
+  const args = {
+    kitty: ['--title', '/deck', node, tuiPath],
+    wezterm: ['start', '--', node, tuiPath],
+    alacritty: ['-e', node, tuiPath],
+    foot: ['--title', '/deck', node, tuiPath],
+    ghostty: ['-e', node, tuiPath],
+    'gnome-terminal': ['--', node, tuiPath],
+    konsole: ['-e', node, tuiPath],
+    xterm: ['-T', '/deck', '-e', node, tuiPath]
+  }[name] || ['-e', node, tuiPath];
+  return { cmd: term, args };
+}
+
+function spawnLinuxTerminal(tuiPath) {
+  const candidates = [process.env.TERMINAL, 'kitty', 'wezterm', 'alacritty', 'foot', 'ghostty', 'gnome-terminal', 'konsole', 'xterm'];
+  for (const term of candidates) {
+    if (!term || !hasBinary(term)) continue;
+    const { cmd, args } = terminalSpawnArgs(term, tuiPath);
+    try {
+      spawn(cmd, args, { detached: true, stdio: 'ignore', cwd: process.cwd() }).unref();
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
 function launchTerminalTUI() {
   const tuiPath = path.join(__dirname, '..', 'tui.js');
   // If invoked interactively directly from a user shell (not captured by agy tool), run TUI inline
@@ -55,12 +93,28 @@ function launchTerminalTUI() {
     require(tuiPath);
     return;
   }
-  // When invoked from inside `agy` via `/deck`, synchronously ask Windows Terminal to open a tab
-  try {
-    execFileSync('wt.exe', ['-w', '0', 'new-tab', '--title', '/deck', 'node', tuiPath], { stdio: 'ignore' });
-  } catch {
-    execFileSync('powershell.exe', ['-NoProfile', '-Command', `Start-Process node -ArgumentList '${tuiPath}'`], { stdio: 'ignore' });
+  if (process.platform === 'win32') {
+    // When invoked from inside `agy` via `/deck`, synchronously ask Windows Terminal to open a tab
+    try {
+      execFileSync('wt.exe', ['-w', '0', 'new-tab', '--title', '/deck', 'node', tuiPath], { stdio: 'ignore' });
+    } catch {
+      execFileSync('powershell.exe', ['-NoProfile', '-Command', `Start-Process node -ArgumentList '${tuiPath}'`], { stdio: 'ignore' });
+    }
+    return;
   }
+  // Linux: prefer a new tab in the running kitty instance via remote control
+  const sockets = [process.env.KITTY_LISTEN_ON, 'unix:/tmp/kitty-rc', ''];
+  for (const to of sockets) {
+    try {
+      const args = ['@'];
+      if (to) args.push('--to', to);
+      args.push('launch', '--type=tab', '--tab-title=/deck', `--cwd=${process.cwd()}`, process.execPath, tuiPath);
+      execFileSync('kitten', args, { stdio: 'ignore' });
+      return;
+    } catch {}
+  }
+  // Fallback: spawn a fresh terminal window running the TUI
+  spawnLinuxTerminal(tuiPath);
 }
 
 async function main() {
@@ -74,18 +128,18 @@ async function main() {
       apiRequest('POST', '/api/quota-endpoint', ep).catch(() => {});
     }
     if (up && !process.stdout.isTTY) {
-      console.log('/deck ya está corriendo en tu terminal. Usa `deck list` o cambia a la pestaña `/deck` en Windows Terminal.');
+      console.log('/deck is already running in your terminal. Use `deck list` or switch to the `/deck` tab.');
       return;
     }
     launchTerminalTUI();
     if (!process.stdout.isTTY || args.includes('--tab')) {
-      console.log('/deck abierto directamente en una pestaña nativa de Windows Terminal.');
+      console.log('/deck opened in a new tab of your terminal.');
     }
     return;
   }
 
   if (!(await isDaemonUp())) {
-    console.error('/deck no está activo aún. Ejecuta `/deck` primero para abrir el multiplexor en terminal.');
+    console.error('/deck is not active yet. Run `deck open` first to start the terminal multiplexer.');
     process.exit(1);
   }
 
@@ -93,13 +147,14 @@ async function main() {
     const groupFilter = cmd === 'peers' ? (process.env.DECK_GROUP || 'isolated') : '';
     const res = await apiRequest('GET', `/api/state${groupFilter ? '?group=' + encodeURIComponent(groupFilter) : ''}`);
     if (!res.panes || !res.panes.length) {
-      console.log(cmd === 'peers' ? 'Sin compañeros en este grupo (terminal en modo Aislado o sin pares).' : 'No hay paneles activos.');
+      console.log(cmd === 'peers' ? 'No peers in this group (pane is Isolated or has no peers).' : 'No active panes.');
       return;
     }
     for (const p of res.panes) {
       if (cmd === 'peers' && p.id === process.env.DECK_PANE_ID) continue;
-      const selfTag = p.id === process.env.DECK_PANE_ID ? ' [TU]' : '';
-      console.log(`[${p.num}] ${p.role}${selfTag} (${p.groupMeta.label}) - ${p.status}${p.attention ? ' [ATENCION]' : ''} - ${p.cwd}`);
+      const selfTag = p.id === process.env.DECK_PANE_ID ? ' [YOU]' : '';
+      const agentTag = p.agent && p.agent !== 'shell' ? ` <${p.agent}>` : '';
+      console.log(`[${p.num}] ${p.role}${selfTag}${agentTag} (${p.groupMeta.label}) - ${p.status}${p.attention ? ' [ATTENTION]' : ''} - ${p.cwd}`);
     }
     return;
   }
@@ -110,25 +165,30 @@ async function main() {
     const cwdIdx = args.indexOf('--cwd');
     const promptIdx = args.indexOf('--prompt');
     const rc = args.includes('--remote-control');
-    const agy = args.includes('--agy');
+    const agent = args.includes('--opencode') || args.includes('--oc') ? 'opencode'
+      : args.includes('--claude') ? 'claude'
+      : args.includes('--agy') || rc ? 'agy'
+      : args.includes('--cloud') || args.includes('--devin-cloud') ? 'devin-cloud'
+      : args.includes('--devin') ? 'devin'
+      : undefined;
 
     const role = roleIdx !== -1 ? args[roleIdx + 1] : (args[1] && !args[1].startsWith('--') ? args[1] : undefined);
     const group = groupIdx !== -1 ? args[groupIdx + 1] : (process.env.DECK_GROUP || 'isolated');
     const cwd = cwdIdx !== -1 ? path.resolve(args[cwdIdx + 1]) : process.cwd();
     const prompt = promptIdx !== -1 ? args[promptIdx + 1] : undefined;
 
-    const res = await apiRequest('POST', '/api/panes', { role, group, cwd, prompt, autoAgy: agy || rc, remoteControl: rc });
-    console.log(`Panel creado: [${res.pane.num}] ${res.pane.role} (${res.pane.groupMeta.label})`);
+    const res = await apiRequest('POST', '/api/panes', { role, group, cwd, prompt, agent, remoteControl: rc });
+    console.log(`Pane created: [${res.pane.num}] ${res.pane.role} (${res.pane.groupMeta.label})`);
     return;
   }
 
   if (cmd === 'role') {
     const target = args.length > 2 ? args[1] : (process.env.DECK_PANE_ID || '1');
     const newRole = args.length > 2 ? args[2] : args[1];
-    if (!newRole) { console.error('Uso: deck role [panel] <nuevo-rol>'); process.exit(1); }
+    if (!newRole) { console.error('Usage: deck role [pane] <new-role>'); process.exit(1); }
     const res = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { role: newRole });
     if (!res.ok) { console.error(res.error); process.exit(1); }
-    console.log(`Rol actualizado: [${res.pane.num}] -> ${res.pane.role}`);
+    console.log(`Role updated: [${res.pane.num}] -> ${res.pane.role}`);
     return;
   }
 
@@ -136,7 +196,7 @@ async function main() {
     if (cmd === 'isolate') {
       const target = args[1] || process.env.DECK_PANE_ID || '1';
       const res = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { group: 'isolated' });
-      console.log(`Panel [${res.pane?.role || target}] puesto en modo Aislado.`);
+      console.log(`Pane [${res.pane?.role || target}] set to Isolated mode.`);
       return;
     }
     if (cmd === 'link' && args.length >= 3) {
@@ -145,14 +205,14 @@ async function main() {
       const grp = (args[3] || 'A').toUpperCase();
       await apiRequest('PATCH', `/api/panes/${encodeURIComponent(p1)}`, { group: grp });
       await apiRequest('PATCH', `/api/panes/${encodeURIComponent(p2)}`, { group: grp });
-      console.log(`Vinculados "${p1}" y "${p2}" en Grupo ${grp}.`);
+      console.log(`Linked "${p1}" and "${p2}" in Group ${grp}.`);
       return;
     }
     const target = args.length > 2 ? args[1] : (process.env.DECK_PANE_ID || '1');
     const grp = (args.length > 2 ? args[2] : args[1] || 'isolated');
     const normGroup = grp.toLowerCase() === 'isolated' || grp.toLowerCase() === 'aislado' ? 'isolated' : grp.toUpperCase();
     const res = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { group: normGroup });
-    console.log(`Grupo actualizado: [${res.pane?.role}] -> ${res.pane?.groupMeta?.label}`);
+    console.log(`Group updated: [${res.pane?.role}] -> ${res.pane?.groupMeta?.label}`);
     return;
   }
 
@@ -162,25 +222,26 @@ async function main() {
     const text = args.slice(2).filter(a => a !== '--force' && a !== '--reply').join(' ');
     const fromId = process.env.DECK_PANE_ID;
     const force = !fromId || args.includes('--force');
-    if (!toTarget || !text) { console.error('Uso: deck send <rol-destino> "<mensaje>" [--reply]'); process.exit(1); }
+    if (!toTarget || !text) { console.error('Usage: deck send <target-role> "<message>" [--reply]'); process.exit(1); }
     const res = await apiRequest('POST', '/api/send', { fromId, toTarget, text, force, reply });
     if (!res.ok) {
       console.error(res.error);
       process.exit(1);
     }
-    console.log(res.queued ? `Mensaje encolado para ${res.to} (${res.group})` : `Mensaje enviado a ${res.to}`);
+    console.log(res.queued ? `Message queued for ${res.to} (${res.group})` : `Message sent to ${res.to}`);
     return;
   }
 
-  console.log(`Comandos de /deck (TUI nativo en terminal):
-  deck open                          Abre /deck directo en terminal
-  deck list                          Lista todos los paneles y sus estados
-  deck peers                         Lista solo los compañeros de tu mismo grupo
-  deck spawn <rol> [--group A..D]    Crea un nuevo panel (aislado por defecto)
-  deck role [panel] <nuevo-rol>      Asigna o cambia el rol/etiqueta de una terminal
-  deck link <rol1> <rol2> [A|B|C|D]  Vincula dos paneles en un grupo de color
-  deck isolate <rol>                 Vuelve a aislar un panel
-  deck send <rol-destino> "mensaje"  Envía un mensaje a otro panel de tu mismo grupo`);
+  console.log(`/deck commands (native terminal TUI):
+  deck open                          Open /deck in your terminal
+  deck list                          List all panes and their status
+  deck peers                         List only peers in your same group
+  deck spawn <role> [--group A..D] [--devin|--cloud|--agy|--claude|--opencode]
+                                     Create a new pane (isolated by default)
+  deck role [pane] <new-role>        Set or rename a pane's role/label
+  deck link <role1> <role2> [A|B|C|D]  Link two panes into a color group
+  deck isolate <role>                Move a pane back to Isolated
+  deck send <target-role> "message"  Send a message to another pane in your group`);
 }
 
 main().catch(err => {
