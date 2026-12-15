@@ -642,7 +642,7 @@ function writeSessionsStore(store) {
     .sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0))
     .slice(0, MAX_SAVED_WORKSPACES);
   const trimmed = { version: 2, lastWorkspace: store.lastWorkspace || null, workspaces: Object.fromEntries(entries) };
-  const tmp = stateFile() + '.tmp';
+  const tmp = `${stateFile()}.${process.pid}.tmp`; // unique per instance so concurrent deck processes don't collide
   fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2));
   fs.renameSync(tmp, stateFile());
 }

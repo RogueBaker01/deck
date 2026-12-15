@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const { execFileSync, spawn } = require('child_process');
 const path = require('path');
@@ -60,16 +61,17 @@ function hasBinary(name) {
 function terminalSpawnArgs(term, tuiPath) {
   const node = process.execPath;
   const name = path.basename(term);
+  const prog = process.env.DECK_PORT ? ['env', `DECK_PORT=${process.env.DECK_PORT}`, node, tuiPath] : [node, tuiPath];
   const args = {
-    kitty: ['--title', '/deck', node, tuiPath],
-    wezterm: ['start', '--', node, tuiPath],
-    alacritty: ['-e', node, tuiPath],
-    foot: ['--title', '/deck', node, tuiPath],
-    ghostty: ['-e', node, tuiPath],
-    'gnome-terminal': ['--', node, tuiPath],
-    konsole: ['-e', node, tuiPath],
-    xterm: ['-T', '/deck', '-e', node, tuiPath]
-  }[name] || ['-e', node, tuiPath];
+    kitty: ['--title', '/deck', ...prog],
+    wezterm: ['start', '--', ...prog],
+    alacritty: ['-e', ...prog],
+    foot: ['--title', '/deck', ...prog],
+    ghostty: ['-e', ...prog],
+    'gnome-terminal': ['--', ...prog],
+    konsole: ['-e', ...prog],
+    xterm: ['-T', '/deck', '-e', ...prog]
+  }[name] || ['-e', ...prog];
   return { cmd: term, args };
 }
 
@@ -84,6 +86,19 @@ function spawnLinuxTerminal(tuiPath) {
     } catch {}
   }
   return false;
+}
+
+function findFreePort(start, end) {
+  return new Promise((resolve) => {
+    let p = start;
+    const tryPort = () => {
+      if (p > end) return resolve(0);
+      const srv = net.createServer();
+      srv.once('error', () => { p += 1; tryPort(); });
+      srv.listen(p, '127.0.0.1', () => srv.close(() => resolve(p)));
+    };
+    tryPort();
+  });
 }
 
 function focusDeckTab() {
@@ -122,7 +137,9 @@ function launchTerminalTUI() {
     try {
       const args = ['@'];
       if (to) args.push('--to', to);
-      args.push('launch', '--type=tab', '--tab-title=/deck', `--cwd=${process.cwd()}`, process.execPath, tuiPath);
+      args.push('launch', '--type=tab', '--tab-title=/deck', `--cwd=${process.cwd()}`);
+      if (process.env.DECK_PORT) args.push(`--env=DECK_PORT=${process.env.DECK_PORT}`);
+      args.push(process.execPath, tuiPath);
       execFileSync('kitten', args, { stdio: 'ignore' });
       return;
     } catch {}
@@ -141,14 +158,24 @@ async function main() {
     if (up && ep) {
       apiRequest('POST', '/api/quota-endpoint', ep).catch(() => {});
     }
-    if (up) {
-      // A second TUI would crash with EADDRINUSE — the daemon lives in the running TUI process
+    const wantNew = args.includes('--new') || args.includes('-n');
+    if (up && !wantNew) {
+      // A second TUI on the same port would crash with EADDRINUSE — the daemon lives in the running TUI process
       if (focusDeckTab()) {
         console.log('/deck is already running — focused its tab.');
       } else {
-        console.log(`/deck is already running at http://127.0.0.1:${PORT} — switch to its terminal tab. If no tab is open, kill the stale process on port ${PORT} and retry.`);
+        console.log(`/deck is already running at http://127.0.0.1:${PORT} — switch to its terminal tab, or run \`deck open --new\` for a second instance.`);
       }
       return;
+    }
+    if (up && wantNew) {
+      const freePort = await findFreePort(PORT + 1, PORT + 20);
+      if (!freePort) {
+        console.error('No free port found for a new /deck instance.');
+        process.exit(1);
+      }
+      process.env.DECK_PORT = String(freePort);
+      console.log(`Starting a new /deck instance on port ${freePort}.`);
     }
     launchTerminalTUI();
     if (!process.stdout.isTTY || args.includes('--tab')) {
@@ -252,7 +279,7 @@ async function main() {
   }
 
   console.log(`/deck commands (native terminal TUI):
-  deck open                          Open /deck in your terminal
+  deck open [--tab] [--new]          Open /deck (focus the running one, or --new for a 2nd instance)
   deck list                          List all panes and their status
   deck peers                         List only peers in your same group
   deck spawn <role> [--group A..D] [--devin|--cloud|--agy|--claude|--opencode]

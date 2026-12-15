@@ -76,7 +76,7 @@ Panes get `DECK_PORT`, `DECK_PANE_ID`, `DECK_ROLE` and `DECK_GROUP` in their env
 
 | Command | What it does |
 |---|---|
-| `deck open [--tab]` | Open the TUI |
+| `deck open [--tab] [--new]` | Open the TUI; focuses the running one, `--new` starts a second instance on a free port |
 | `deck list` | All panes: agent, group, status, cwd |
 | `deck peers` | Just the panes in your group |
 | `deck spawn [role] [opts]` | New pane — `--role`, `--group A..D`, `--cwd`, agent flags, `--prompt "..."` |
@@ -96,7 +96,7 @@ deck send ui "Endpoint /users is ready"
 
 | Var | Default | What |
 |---|---|---|
-| `DECK_PORT` | `4777` | Local HTTP/WS port |
+| `DECK_PORT` | `4777` | Local HTTP/WS port (`deck open --new` picks a free one automatically) |
 | `DECK_NO_NOTIFY` | `0` | `1` = no desktop notifications or bell |
 | `DECK_NOTIFY_BIN` | `ai-notify` | Custom notifier (gets `deck notification` + JSON on stdin) |
 | `DECK_SHELL` | `$SHELL` | Shell inside panes |

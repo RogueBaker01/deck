@@ -185,7 +185,7 @@ assert.strictEqual(Object.keys(store.workspaces).length, 2, 'Both workspace sess
 assert.strictEqual(store.workspaces['/tmp/deck-ws-a'].panes.length, 3, 'ws-a keeps its own 3 panes');
 assert.strictEqual(store.workspaces['/tmp/deck-ws-b'].panes.length, 4, 'ws-b has its own 4 panes');
 assert.strictEqual(store.lastWorkspace, '/tmp/deck-ws-b');
-assert.ok(!fs.existsSync(statePath + '.tmp'), 'atomic write must not leave tmp file');
+assert.deepStrictEqual(fs.readdirSync(tmpStateDir).filter(f => f.endsWith('.tmp')), [], 'atomic write must not leave tmp files');
 
 let saved = listSavedSessions();
 assert.strictEqual(saved[0].workspace, '/tmp/deck-ws-b', 'current workspace sorts first');
