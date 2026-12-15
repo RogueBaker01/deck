@@ -86,6 +86,20 @@ function spawnLinuxTerminal(tuiPath) {
   return false;
 }
 
+function focusDeckTab() {
+  const sockets = [process.env.KITTY_LISTEN_ON, 'unix:/tmp/kitty-rc', ''];
+  for (const to of sockets) {
+    try {
+      const args = ['@'];
+      if (to) args.push('--to', to);
+      args.push('focus-tab', '--match', 'title:/deck');
+      execFileSync('kitten', args, { stdio: 'ignore' });
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
 function launchTerminalTUI() {
   const tuiPath = path.join(__dirname, '..', 'tui.js');
   // If invoked interactively directly from a user shell (not captured by agy tool), run TUI inline
@@ -127,8 +141,13 @@ async function main() {
     if (up && ep) {
       apiRequest('POST', '/api/quota-endpoint', ep).catch(() => {});
     }
-    if (up && !process.stdout.isTTY) {
-      console.log('/deck is already running in your terminal. Use `deck list` or switch to the `/deck` tab.');
+    if (up) {
+      // A second TUI would crash with EADDRINUSE — the daemon lives in the running TUI process
+      if (focusDeckTab()) {
+        console.log('/deck is already running — focused its tab.');
+      } else {
+        console.log(`/deck is already running at http://127.0.0.1:${PORT} — switch to its terminal tab. If no tab is open, kill the stale process on port ${PORT} and retry.`);
+      }
       return;
     }
     launchTerminalTUI();

@@ -1144,6 +1144,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 const wss = new WebSocketServer({ server });
+wss.on('error', () => {}); // listen() failures surface on the http server; startServer reports them
 wss.on('connection', (ws) => {
   clients.add(ws);
   ws.send(JSON.stringify({
@@ -1190,7 +1191,14 @@ wss.on('connection', (ws) => {
 });
 
 function startServer(port = PORT, opts = {}) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error(`/deck is already running at http://127.0.0.1:${port} — switch to its tab or stop the process on port ${port} first.`);
+        process.exit(1);
+      }
+      reject(err);
+    });
     server.listen(port, '127.0.0.1', () => {
       if (panes.size === 0 && !opts.noDefaultPane && process.env.DECK_NO_DEFAULT_PANE !== '1') {
         createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
