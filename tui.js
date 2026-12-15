@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
 const path = require('path');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -242,7 +242,7 @@ function sessionPickerPanel(cols) {
     ? [selSess.workspace.replace(home, '~'), selSess.panes.map(p => p.role).slice(0, 4).join(' · ')]
         .concat(openPort ? [`already open on :${openPort} — switch to its tab instead?`] : [])
     : ['Start with a fresh Main Agent pane'];
-  const footer = '↑↓ select · ⏎ resume · esc new';
+  const footer = '↑↓ select · ⏎ resume · ^D del · esc new';
   const innerW = Math.min(
     Math.max(38, ...items.map(i => vlen(i.text) + 4), ...detail.map(d => Math.min(d.length + 2, 40)), footer.length + 2),
     Math.max(28, cols - 6)
@@ -453,7 +453,7 @@ function render() {
     bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · q quit · ? help';
   }
   if (pendingRestores) {
-    bottomTxt = ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · esc new`;
+    bottomTxt = ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · ^D del · esc new`;
   } else if (promptMode) {
     const label = promptMode.kind === 'role' ? 'New role: ' : 'Send to peer (role:message): ';
     bottomTxt = ' ' + bold(label) + promptMode.buffer;
@@ -710,6 +710,18 @@ function handleKeyInput(buf) {
       return;
     }
     if (str === '\x1b') { pickNew(); return; }
+    if (str === '\x04' || str === '\x1b[3~') { // Ctrl+D / Del — delete selected saved session
+      const s = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
+      if (s) {
+        deleteSavedSession(s.workspace);
+        pendingRestores = pendingRestores.filter(x => x.workspace !== s.workspace);
+        sessionPickIndex = Math.min(sessionPickIndex, Math.max(0, filtered.length - 1));
+        statusBanner = ` Session deleted: ${s.workspace}`;
+        if (pendingRestores.length === 0) { pickNew(); return; }
+        scheduleRender();
+      }
+      return;
+    }
     if (str === '\x7f' || str === '\b') { sessionSearch = sessionSearch.slice(0, -1); sessionPickIndex = 0; scheduleRender(); return; }
     if (/^[ -~]+$/.test(str)) { sessionSearch += str; sessionPickIndex = 0; scheduleRender(); return; }
     return;

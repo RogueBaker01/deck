@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 process.env.DECK_NO_DEFAULT_PANE = '1';
 process.env.DECK_NO_STATE = '1';
-const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore, listRunningInstances, registerInstance, unregisterInstance } = require('./server');
+const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance } = require('./server');
 
 // 1. Default isolation check
 const pUsb = createPane({ role: 'Resetear USB', group: 'isolated' });
@@ -224,6 +224,18 @@ assert.strictEqual(listRunningInstances().length, 1, 'dead pid is pruned');
 unregisterInstance();
 assert.deepStrictEqual(listRunningInstances(), [], 'unregister removes self');
 delete process.env.DECK_INSTANCES_FILE;
+
+// 8e. deleteSavedSession removes only that workspace
+process.env.DECK_WORKSPACE = '/dir/a';
+saveSessionState();
+process.env.DECK_WORKSPACE = '/dir/b';
+saveSessionState();
+assert.strictEqual(listSavedSessions().length, 2);
+assert.strictEqual(deleteSavedSession('/dir/a'), true);
+const remaining = listSavedSessions();
+assert.strictEqual(remaining.length, 1, 'only /dir/a deleted');
+assert.strictEqual(remaining[0].workspace, '/dir/b');
+assert.strictEqual(deleteSavedSession('/nope'), false, 'missing workspace is a no-op');
 
 process.env.DECK_NO_STATE = '1';
 delete process.env.DECK_STATE_FILE;

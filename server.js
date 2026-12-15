@@ -35,6 +35,18 @@ function stateFile() { return process.env.DECK_STATE_FILE || path.join(__dirname
 function instancesFile() { return process.env.DECK_INSTANCES_FILE || path.join(__dirname, '.deck-instances.json'); }
 function workspaceKey() { return process.env.DECK_WORKSPACE || process.cwd(); }
 
+function deleteSavedSession(workspace) {
+  try {
+    const store = readSessionsStore();
+    if (!store.workspaces[workspace]) return false;
+    delete store.workspaces[workspace];
+    writeSessionsStore(store);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function listRunningInstances() {
   try {
     if (!fs.existsSync(instancesFile())) return [];
@@ -1249,4 +1261,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
