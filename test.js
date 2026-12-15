@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 process.env.DECK_NO_DEFAULT_PANE = '1';
 process.env.DECK_NO_STATE = '1';
-const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload } = require('./server');
+const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore } = require('./server');
 
 // 1. Default isolation check
 const pUsb = createPane({ role: 'Resetear USB', group: 'isolated' });
@@ -168,7 +168,55 @@ assert.strictEqual(quotaSummary.pools[0].remainingPct, 39);
 assert.strictEqual(quotaSummary.pools[1].label, 'Claude / GPT');
 assert.strictEqual(quotaSummary.pools[1].remainingPct, 34);
 
-// 8. startServer with noDefaultPane leaves panes empty until user chooses [S] or [N]
+// 8. Per-workspace session registry: workspaces don't clobber each other
+const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-state-'));
+const statePath = path.join(tmpStateDir, 'state.json');
+process.env.DECK_STATE_FILE = statePath;
+delete process.env.DECK_NO_STATE;
+
+process.env.DECK_WORKSPACE = '/tmp/deck-ws-a';
+saveSessionState();
+process.env.DECK_WORKSPACE = '/tmp/deck-ws-b';
+createPane({ role: 'B-only', group: 'isolated' });
+saveSessionState();
+
+let store = readSessionsStore();
+assert.strictEqual(Object.keys(store.workspaces).length, 2, 'Both workspace sessions must coexist');
+assert.strictEqual(store.workspaces['/tmp/deck-ws-a'].panes.length, 3, 'ws-a keeps its own 3 panes');
+assert.strictEqual(store.workspaces['/tmp/deck-ws-b'].panes.length, 4, 'ws-b has its own 4 panes');
+assert.strictEqual(store.lastWorkspace, '/tmp/deck-ws-b');
+assert.ok(!fs.existsSync(statePath + '.tmp'), 'atomic write must not leave tmp file');
+
+let saved = listSavedSessions();
+assert.strictEqual(saved[0].workspace, '/tmp/deck-ws-b', 'current workspace sorts first');
+assert.strictEqual(saved[1].workspace, '/tmp/deck-ws-a');
+process.env.DECK_WORKSPACE = '/tmp/deck-ws-a';
+saved = listSavedSessions();
+assert.strictEqual(saved[0].workspace, '/tmp/deck-ws-a', 'current workspace sorts first after switch');
+assert.strictEqual(loadPreviousSession().panes.length, 3, 'loadPreviousSession returns only ws-a panes');
+
+// 8b. Legacy { savedAt, panes } state file migrates into the workspace registry
+fs.writeFileSync(statePath, JSON.stringify({
+  savedAt: 5,
+  panes: [{ role: 'L', cwd: '/tmp/legacy-ws', agent: 'claude', sessionId: 's1' }]
+}));
+saved = listSavedSessions();
+assert.strictEqual(saved.length, 1);
+assert.strictEqual(saved[0].workspace, '/tmp/legacy-ws', 'legacy file keys by majority pane cwd');
+assert.strictEqual(saved[0].panes[0].sessionId, 's1');
+
+// 8c. Missing/corrupt file yields empty list
+fs.rmSync(statePath);
+assert.deepStrictEqual(listSavedSessions(), []);
+fs.writeFileSync(statePath, 'not json{');
+assert.deepStrictEqual(listSavedSessions(), []);
+
+process.env.DECK_NO_STATE = '1';
+delete process.env.DECK_STATE_FILE;
+delete process.env.DECK_WORKSPACE;
+fs.rmSync(tmpStateDir, { recursive: true, force: true });
+
+// 9. startServer with noDefaultPane leaves panes empty until user chooses [S] or [N]
 (async () => {
   for (const p of panes.values()) p.kill();
   panes.clear();

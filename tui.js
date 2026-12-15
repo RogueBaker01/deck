@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
+const path = require('path');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -35,7 +36,10 @@ const trunc = (s, n) => {
 const xterms = new Map(); // id -> Terminal
 let focusedId = null;
 let promptMode = null; // { kind: 'role'|'send', buffer: '', targetId }
-let pendingRestore = null;
+let pendingRestores = null; // [{ workspace, savedAt, panes }] saved sessions offered at startup
+let sessionPickIndex = 0;   // picker cursor: 0 = '+ New session', 1..n = saved sessions
+let sessionSearch = '';     // picker search filter
+let lastPickerRect = null;  // last painted picker rect, erased when it moves/closes
 let statusBanner = '';
 let prefixArmed = false; // Ctrl+B pressed, waiting for the command key
 let showHelp = false;
@@ -210,6 +214,53 @@ function scheduleRender() {
   }, 16);
 }
 
+function sessionPickerPanel(cols) {
+  const vlen = (l) => l.replace(/\x1b\[[0-9;]*m/g, '').length;
+  const pad = (l, n) => l + ' '.repeat(Math.max(0, n - vlen(l)));
+  const age = (ts) => {
+    const m = Math.max(0, Math.round((Date.now() - ts) / 60000));
+    return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+  };
+  const q = sessionSearch.toLowerCase();
+  const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
+  const items = [{ text: '+ New session', sel: sessionPickIndex === 0 }];
+  filtered.forEach((s, i) => {
+    const counts = {};
+    for (const p of s.panes) counts[p.agent || 'shell'] = (counts[p.agent || 'shell'] || 0) + 1;
+    const agents = Object.entries(counts).map(([a, c]) => c > 1 ? `${a}x${c}` : a).join(' ').slice(0, 10).padEnd(10);
+    const cur = s.workspace === process.cwd() ? '*' : ' ';
+    const name = (path.basename(s.workspace) || s.workspace).slice(0, 15).padEnd(15);
+    const ageStr = age(s.savedAt).padStart(4);
+    items.push({ text: `${cur} ${name} ${String(s.panes.length).padStart(2)}p ${agents} ${ageStr}`, sel: sessionPickIndex === i + 1, s });
+  });
+  const selSess = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
+  const home = process.env.HOME || '';
+  const detail = selSess
+    ? [selSess.workspace.replace(home, '~'), selSess.panes.map(p => p.role).slice(0, 4).join(' · ')]
+    : ['Start with a fresh Main Agent pane'];
+  const footer = '↑↓ select · ⏎ resume · esc new';
+  const innerW = Math.min(
+    Math.max(38, ...items.map(i => vlen(i.text) + 4), ...detail.map(d => Math.min(d.length + 2, 40)), footer.length + 2),
+    Math.max(28, cols - 6)
+  );
+  const b = (s) => fg(RGB.border, s);
+  const body = (content) => b('│') + pad(' ' + content, innerW) + b('│');
+  const titleTxt = ` Saved sessions (${pendingRestores.length}) `;
+  const lines = [b('╭─') + fg(RGB.focus, bold(titleTxt)) + b('─'.repeat(Math.max(0, innerW - 1 - titleTxt.length))) + b('╮')];
+  lines.push(body(fg(RGB.muted, '/' + (sessionSearch || 'search'))));
+  lines.push(body(''));
+  for (const it of items) {
+    lines.push(it.sel
+      ? b('│') + bg(RGB.bgActive, bold(pad(' > ' + it.text, innerW))) + b('│')
+      : body('  ' + it.text));
+  }
+  lines.push(body(''));
+  for (const d of detail) lines.push(body(fg(RGB.muted, trunc(d, innerW - 2))));
+  lines.push(body(fg(RGB.muted, footer)));
+  lines.push(b('╰' + '─'.repeat(innerW) + '╯'));
+  return { lines, w: innerW + 2, h: lines.length };
+}
+
 function render() {
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 32;
@@ -230,6 +281,16 @@ function render() {
   const doneCount = paneList.filter(p => p.done).length;
 
   let out = '\x1b[?25l'; // hide cursor during paint
+
+  // Erase the previous session-picker rect first if it moved or was dismissed,
+  // so panes/sidebar painted later this frame cover it cleanly
+  const picker = pendingRestores ? sessionPickerPanel(cols) : null;
+  const pickerRect = picker ? { r0: 2, c0: Math.max(1, cols - picker.w - 3), w: picker.w, h: picker.h } : null;
+  if (lastPickerRect && (!pickerRect || pickerRect.c0 !== lastPickerRect.c0 || pickerRect.w !== lastPickerRect.w || pickerRect.h !== lastPickerRect.h)) {
+    for (let r = lastPickerRect.r0; r < lastPickerRect.r0 + lastPickerRect.h; r++) {
+      out += moveTo(r, lastPickerRect.c0) + ' '.repeat(lastPickerRect.w);
+    }
+  }
 
   // 1. Topbar (Row 1)
   const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
@@ -387,9 +448,8 @@ function render() {
   if (prefixArmed) {
     bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · q quit · ? help';
   }
-  if (pendingRestore) {
-    const names = pendingRestore.panes.map(p => p.role).slice(0, 4).join(', ');
-    bottomTxt = ` Restore previous session (${pendingRestore.panes.length} panes: ${names})? [S] Yes, restore  [N] No`;
+  if (pendingRestores) {
+    bottomTxt = ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · esc new`;
   } else if (promptMode) {
     const label = promptMode.kind === 'role' ? 'New role: ' : 'Send to peer (role:message): ';
     bottomTxt = ' ' + bold(label) + promptMode.buffer;
@@ -416,7 +476,13 @@ function render() {
     });
     out += moveTo(r0 + h - 1, c0) + bg(RGB.bgTop, ' '.repeat(w));
   }
-  out += moveTo(rows, 1) + (pendingRestore ? bg(RGB.blue, bold(trunc(bottomTxt, cols))) : bg(RGB.bgTop, trunc(bottomTxt, cols)));
+  if (picker && pickerRect) {
+    picker.lines.forEach((l, i) => {
+      out += moveTo(pickerRect.r0 + i, pickerRect.c0) + l;
+    });
+  }
+  lastPickerRect = pickerRect;
+  out += moveTo(rows, 1) + (pendingRestores ? bg(RGB.blue, bold(trunc(bottomTxt, cols))) : bg(RGB.bgTop, trunc(bottomTxt, cols)));
 
   if (promptMode) {
     const pLen = (promptMode.kind === 'role' ? 11 : 29) + promptMode.buffer.length;
@@ -588,7 +654,7 @@ function handleKeyInput(buf) {
     const bits = mods - 1;
     const p = panes.get(focusedId);
     const deckOwned = code === 9 || ((bits & 4) && (code === 113 || code === 98)); // Tab-mods, Ctrl+Q, Ctrl+B stay deck keys
-    const deckCtx = promptMode || pendingRestore || showHelp; // deck's own prompts always take legacy bytes
+    const deckCtx = promptMode || pendingRestores || showHelp; // deck's own prompts always take legacy bytes
     if (p && p.kittyKeys && !deckOwned && !deckCtx) {
       str = km[0]; // app speaks kitty protocol (e.g. claude) — pass the raw CSI-u event
     } else if (p && p.modifyOtherKeys && (bits & 1) && !deckOwned && !deckCtx) {
@@ -609,24 +675,39 @@ function handleKeyInput(buf) {
     return;
   }
 
-  // Restore previous session prompt ([S] / [N])
-  if (pendingRestore) {
-    if (/^[sy\r\n]$/i.test(str)) {
-      const count = restorePreviousSession(pendingRestore);
-      pendingRestore = null;
-      statusBanner = ` Previous session restored (${count} panes).`;
-      scheduleRender();
-      return;
-    }
-    if (/^[n\x1b]$/i.test(str)) {
-      pendingRestore = null;
+  // Saved-session picker (devin-style): ↑↓ navigate, ⏎ resume, type to filter, esc = new session
+  if (pendingRestores) {
+    const q = sessionSearch.toLowerCase();
+    const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
+    const total = filtered.length + 1; // row 0 = '+ New session'
+    if (sessionPickIndex >= total) sessionPickIndex = 0;
+    const pickNew = () => {
+      pendingRestores = null;
+      sessionPickIndex = 0;
+      sessionSearch = '';
       if (panes.size === 0) {
         createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
       statusBanner = ' Fresh session started with agy.';
       scheduleRender();
+    };
+    const restore = (s) => {
+      const count = restorePreviousSession({ savedAt: s.savedAt, panes: s.panes });
+      pendingRestores = null;
+      sessionPickIndex = 0;
+      sessionSearch = '';
+      statusBanner = ` Session restored: ${s.workspace} (${count} panes).`;
+      scheduleRender();
+    };
+    if (/^\x1b\[(?:1;\d+)?A$/.test(str)) { sessionPickIndex = (sessionPickIndex + total - 1) % total; scheduleRender(); return; }
+    if (/^\x1b\[(?:1;\d+)?B$/.test(str)) { sessionPickIndex = (sessionPickIndex + 1) % total; scheduleRender(); return; }
+    if (str === '\r' || str === '\n') {
+      if (sessionPickIndex === 0) pickNew(); else restore(filtered[sessionPickIndex - 1]);
       return;
     }
+    if (str === '\x1b') { pickNew(); return; }
+    if (str === '\x7f' || str === '\b') { sessionSearch = sessionSearch.slice(0, -1); sessionPickIndex = 0; scheduleRender(); return; }
+    if (/^[ -~]+$/.test(str)) { sessionSearch += str; sessionPickIndex = 0; scheduleRender(); return; }
     return;
   }
 
@@ -741,11 +822,13 @@ function cleanupAndExit() {
 }
 
 async function main() {
-  pendingRestore = loadPreviousSession();
-  await startServer(undefined, { noDefaultPane: Boolean(pendingRestore) });
-  if (pendingRestore) {
-    const names = pendingRestore.panes.map(p => p.role).slice(0, 3).join(', ');
-    notifyDesktop('/deck · Previous session found', `Restore ${pendingRestore.panes.length} panes (${names})? Press [S] in /deck.`);
+  const saved = listSavedSessions();
+  pendingRestores = saved.length ? saved : null;
+  await startServer(undefined, { noDefaultPane: Boolean(pendingRestores) });
+  if (pendingRestores) {
+    const s = pendingRestores[0];
+    const names = s.panes.map(p => p.role).slice(0, 3).join(', ');
+    notifyDesktop('/deck · Saved sessions found', `${saved.length} workspace session(s) — latest: ${path.basename(s.workspace) || s.workspace} (${s.panes.length} panes: ${names}). Pick in /deck.`);
   }
   setInterval(saveSessionState, 15000).unref();
   setInterval(scheduleRender, 5000).unref();

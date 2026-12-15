@@ -28,8 +28,11 @@ const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
 const CLAUDE_RE = /code\.claude\.com|claude code/i;
 const OPENCODE_DB = path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
 const OPENCODE_RE = /\bopencode\b/i;
-const STATE_FILE = path.join(__dirname, '.deck-state.json');
 const QUOTA_FILE = path.join(__dirname, '.deck-quota.json');
+const MAX_SAVED_WORKSPACES = 25;
+
+function stateFile() { return process.env.DECK_STATE_FILE || path.join(__dirname, '.deck-state.json'); }
+function workspaceKey() { return process.env.DECK_WORKSPACE || process.cwd(); }
 
 const GROUPS = {
   isolated: { id: 'isolated', label: 'Isolated', color: '#52525b' },
@@ -615,6 +618,35 @@ function detectAgentFromBuffer(buffer) {
   return null;
 }
 
+function readSessionsStore() {
+  try {
+    if (!fs.existsSync(stateFile())) return { workspaces: {} };
+    const data = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
+    if (data && data.workspaces && typeof data.workspaces === 'object') {
+      return { workspaces: data.workspaces, lastWorkspace: data.lastWorkspace || null };
+    }
+    // Legacy schema { savedAt, panes } — wrap as a workspace keyed by the majority pane cwd
+    if (data && Array.isArray(data.panes) && data.panes.length) {
+      const counts = {};
+      for (const p of data.panes) if (p.cwd) counts[p.cwd] = (counts[p.cwd] || 0) + 1;
+      const key = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || '(unknown)';
+      return { workspaces: { [key]: { savedAt: data.savedAt || 0, panes: data.panes } }, lastWorkspace: key };
+    }
+  } catch {}
+  return { workspaces: {} };
+}
+
+function writeSessionsStore(store) {
+  const entries = Object.entries(store.workspaces)
+    .filter(([, v]) => v && Array.isArray(v.panes) && v.panes.length)
+    .sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0))
+    .slice(0, MAX_SAVED_WORKSPACES);
+  const trimmed = { version: 2, lastWorkspace: store.lastWorkspace || null, workspaces: Object.fromEntries(entries) };
+  const tmp = stateFile() + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2));
+  fs.renameSync(tmp, stateFile());
+}
+
 function saveSessionState() {
   if (process.env.DECK_NO_STATE === '1') return;
   try {
@@ -631,19 +663,26 @@ function saveSessionState() {
       };
     });
     if (snapshot.length > 0) {
-      fs.writeFileSync(STATE_FILE, JSON.stringify({ savedAt: Date.now(), panes: snapshot }, null, 2));
+      const store = readSessionsStore();
+      store.workspaces[workspaceKey()] = { savedAt: Date.now(), panes: snapshot };
+      store.lastWorkspace = workspaceKey();
+      writeSessionsStore(store);
     }
   } catch {}
 }
 
+function listSavedSessions() {
+  if (process.env.DECK_NO_STATE === '1') return [];
+  const store = readSessionsStore();
+  return Object.entries(store.workspaces)
+    .map(([workspace, v]) => ({ workspace, savedAt: v.savedAt || 0, panes: v.panes }))
+    .filter(s => s.panes.length)
+    .sort((a, b) => (b.workspace === workspaceKey()) - (a.workspace === workspaceKey()) || b.savedAt - a.savedAt);
+}
+
 function loadPreviousSession() {
-  try {
-    if (!fs.existsSync(STATE_FILE)) return null;
-    const data = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    return Array.isArray(data.panes) && data.panes.length > 0 ? data : null;
-  } catch {
-    return null;
-  }
+  const match = listSavedSessions().find(s => s.workspace === workspaceKey());
+  return match ? { savedAt: match.savedAt, panes: match.panes } : null;
 }
 
 function restorePreviousSession(saved) {
@@ -1167,4 +1206,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
