@@ -39,6 +39,7 @@ let promptMode = null; // { kind: 'role'|'send', buffer: '', targetId }
 let pendingRestores = null; // [{ workspace, savedAt, panes }] saved sessions offered at startup
 let sessionPickIndex = 0;   // picker cursor: 0 = '+ New session', 1..n = saved sessions
 let sessionSearch = '';     // picker search filter
+let sessionDeleteWs = null; // workspace awaiting delete confirmation (y/n)
 let lastPickerRect = null;  // last painted picker rect, erased when it moves/closes
 let statusBanner = '';
 let prefixArmed = false; // Ctrl+B pressed, waiting for the command key
@@ -242,7 +243,9 @@ function sessionPickerPanel(cols) {
     ? [selSess.workspace.replace(home, '~'), selSess.panes.map(p => p.role).slice(0, 4).join(' · ')]
         .concat(openPort ? [`already open on :${openPort} — switch to its tab instead?`] : [])
     : ['Start with a fresh Main Agent pane'];
-  const footer = '↑↓ select · ⏎ resume · ^D del · esc new';
+  const footer = sessionDeleteWs
+    ? `Delete '${path.basename(sessionDeleteWs) || sessionDeleteWs}'? [y] yes · [n/esc] cancel`
+    : '↑↓ select · ⏎ resume · ^D del · esc new';
   const innerW = Math.min(
     Math.max(38, ...items.map(i => vlen(i.text) + 4), ...detail.map(d => Math.min(d.length + 2, 40)), footer.length + 2),
     Math.max(28, cols - 6)
@@ -260,7 +263,7 @@ function sessionPickerPanel(cols) {
   }
   lines.push(body(''));
   for (const d of detail) lines.push(body(fg(RGB.muted, trunc(d, innerW - 2))));
-  lines.push(body(fg(RGB.muted, footer)));
+  lines.push(body(sessionDeleteWs ? fg(RGB.coral, bold(footer)) : fg(RGB.muted, footer)));
   lines.push(b('╰' + '─'.repeat(innerW) + '╯'));
   return { lines, w: innerW + 2, h: lines.length };
 }
@@ -453,7 +456,9 @@ function render() {
     bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · q quit · ? help';
   }
   if (pendingRestores) {
-    bottomTxt = ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · ^D del · esc new`;
+    bottomTxt = sessionDeleteWs
+      ? ` Delete '${path.basename(sessionDeleteWs) || sessionDeleteWs}'? [y] confirm · [n/esc] cancel`
+      : ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · ^D del · esc new`;
   } else if (promptMode) {
     const label = promptMode.kind === 'role' ? 'New role: ' : 'Send to peer (role:message): ';
     bottomTxt = ' ' + bold(label) + promptMode.buffer;
@@ -689,6 +694,7 @@ function handleKeyInput(buf) {
       pendingRestores = null;
       sessionPickIndex = 0;
       sessionSearch = '';
+      sessionDeleteWs = null;
       if (panes.size === 0) {
         createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
@@ -700,9 +706,23 @@ function handleKeyInput(buf) {
       pendingRestores = null;
       sessionPickIndex = 0;
       sessionSearch = '';
+      sessionDeleteWs = null;
       statusBanner = ` Session restored: ${s.workspace} (${count} panes).`;
       scheduleRender();
     };
+    if (sessionDeleteWs) { // delete confirmation armed: [y] deletes, anything else cancels
+      const ws = sessionDeleteWs;
+      sessionDeleteWs = null;
+      if (str === 'y' || str === 'Y') {
+        deleteSavedSession(ws);
+        pendingRestores = pendingRestores.filter(x => x.workspace !== ws);
+        sessionPickIndex = Math.min(sessionPickIndex, Math.max(0, filtered.length - 1));
+        statusBanner = ` Session deleted: ${ws}`;
+        if (pendingRestores.length === 0) { pickNew(); return; }
+      }
+      scheduleRender();
+      return;
+    }
     if (/^\x1b\[(?:1;\d+)?A$/.test(str)) { sessionPickIndex = (sessionPickIndex + total - 1) % total; scheduleRender(); return; }
     if (/^\x1b\[(?:1;\d+)?B$/.test(str)) { sessionPickIndex = (sessionPickIndex + 1) % total; scheduleRender(); return; }
     if (str === '\r' || str === '\n') {
@@ -710,16 +730,9 @@ function handleKeyInput(buf) {
       return;
     }
     if (str === '\x1b') { pickNew(); return; }
-    if (str === '\x04' || str === '\x1b[3~') { // Ctrl+D / Del — delete selected saved session
+    if (str === '\x04' || str === '\x1b[3~') { // Ctrl+D / Del — ask before deleting
       const s = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
-      if (s) {
-        deleteSavedSession(s.workspace);
-        pendingRestores = pendingRestores.filter(x => x.workspace !== s.workspace);
-        sessionPickIndex = Math.min(sessionPickIndex, Math.max(0, filtered.length - 1));
-        statusBanner = ` Session deleted: ${s.workspace}`;
-        if (pendingRestores.length === 0) { pickNew(); return; }
-        scheduleRender();
-      }
+      if (s) { sessionDeleteWs = s.workspace; scheduleRender(); }
       return;
     }
     if (str === '\x7f' || str === '\b') { sessionSearch = sessionSearch.slice(0, -1); sessionPickIndex = 0; scheduleRender(); return; }
