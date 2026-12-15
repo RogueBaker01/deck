@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/deck.png" width="140" alt="/deck mascot">
+  <img src="assets/deck.png" width="160" alt="AI agents">
 </p>
 
 <h1 align="center">/deck</h1>
@@ -17,12 +17,12 @@ Right now it's built for **Linux + kitty** (opens in a kitty tab through remote 
 
 | | Agent | Command | Key | Spawn flag |
 |---|---|---|---|---|
-| <img src="assets/devin.png" width="20"> | **Devin** (the default) | `devin` | `Ctrl+B d` | `--devin` |
-| <img src="assets/devin.png" width="20"> | **Devin Cloud** | `devin --cloud` | `Ctrl+B v` | `--cloud` |
-| <img src="assets/agy.png" width="20"> | **Antigravity** | `agy` | `Ctrl+B a` | `--agy` |
-| <img src="assets/agy.png" width="20"> | **Antigravity RC** | `agy --remote-control` | `Ctrl+B r` | `--remote-control` |
-| <img src="assets/claude.png" width="20"> | **Claude Code** | `claude` | `Ctrl+B c` | `--claude` |
-| <img src="assets/opencode.png" width="20"> | **OpenCode** | `opencode` | `Ctrl+B o` | `--opencode` |
+| <img src="assets/devin.png" width="36"> | **Devin** | `devin` | `Ctrl+B d` | `--devin` |
+| <img src="assets/devin.png" width="36"> | **Devin Cloud** | `devin --cloud` | `Ctrl+B v` | `--cloud` |
+| <img src="assets/agy.png" width="36"> | **Antigravity** (the default) | `agy` | `Ctrl+B a` | `--agy` |
+| <img src="assets/agy.png" width="36"> | **Antigravity RC** | `agy --remote-control` | `Ctrl+B r` | `--remote-control` |
+| <img src="assets/claude.png" width="36"> | **Claude Code** | `claude` | `Ctrl+B c` | `--claude` |
+| <img src="assets/opencode.png" width="36"> | **OpenCode** | `opencode` | `Ctrl+B o` | `--opencode` |
 | | plain terminal | `$SHELL` | `Ctrl+B t` | — |
 
 `devin --cloud` is handy: the session runs on a cloud VM and shows up in the Devin app, so you can keep poking it from your phone and it survives closing the terminal. Inside a regular devin pane, `/handoff` moves it to the cloud and `/pickup` pulls the PR branch back locally.
@@ -55,7 +55,7 @@ deck open          # TUI in this terminal
 deck open --tab    # new kitty tab
 ```
 
-It boots with one `devin` pane called `Main Agent`.
+It boots with one `agy` pane called `Main Agent`.
 
 ## Keys
 
@@ -101,7 +101,7 @@ deck send ui "Endpoint /users is ready"
 | `DECK_NOTIFY_BIN` | `ai-notify` | Custom notifier (gets `deck notification` + JSON on stdin) |
 | `DECK_SHELL` | `$SHELL` | Shell inside panes |
 | `DECK_NO_STATE` | `0` | `1` = don't read/write `.deck-state.json` |
-| `DECK_NO_DEFAULT_PANE` | `0` | `1` = don't spawn the initial devin pane |
+| `DECK_NO_DEFAULT_PANE` | `0` | `1` = don't spawn the initial pane |
 
 ## Layout
 
@@ -135,3 +135,20 @@ Plus a spawn flag in `bin/deck.js` and a prefix key in `tui.js`.
 ```bash
 npm test
 ```
+
+## Made by
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/RogueBaker01"><img src="assets/roguebaker01.jpg" width="80"><br>
+      <b>Bernardo Nolasco</b></a><br>
+      <a href="https://github.com/RogueBaker01">@RogueBaker01</a> — built the original /deck on Windows
+    </td>
+    <td align="center">
+      <a href="https://github.com/dferram"><img src="assets/dferram.jpg" width="80"><br>
+      <b>Fernando Ramírez</b></a><br>
+      <a href="https://github.com/dferram">@dferram</a> — Linux/kitty port, added devin/claude/opencode agents
+    </td>
+  </tr>
+</table>
