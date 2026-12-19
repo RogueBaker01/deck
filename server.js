@@ -549,6 +549,22 @@ function broadcast(msg) {
   }
 }
 
+// True when the file's first bytes mention the pane's cwd — used to bind a session
+// transcript to the pane that actually spawned it, so a pane never claims a
+// transcript that belongs to a different workspace.
+function fileHeadMentionsCwd(filePath, cwd, maxBytes = 262144) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(maxBytes);
+      const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+      const head = buf.slice(0, n).toString('utf8');
+      const esc = cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(esc + '(?:\\s*\\(cwd\\)|[^\\w/.\\-]|$)').test(head);
+    } finally { fs.closeSync(fd); }
+  } catch { return false; }
+}
+
 function detectAgySessionId(pane) {
   const brainDir = path.join(AGY_DIR, 'brain');
   if (!fs.existsSync(brainDir)) return null;
@@ -562,11 +578,12 @@ function detectAgySessionId(pane) {
         let mtime = 0;
         try { mtime = fs.statSync(tPath).mtimeMs; } catch {}
         if (!mtime) { try { mtime = fs.statSync(dirPath).mtimeMs; } catch {} }
-        return { id: d.name, mtime };
+        return { id: d.name, mtime, tPath };
       })
-      .filter(c => c.mtime >= pane.createdAt - 2000)
       .sort((a, b) => b.mtime - a.mtime);
-    if (candidates.length) return candidates[0].id;
+    const own = candidates.find(c => c.mtime >= pane.createdAt - 2000 && fileHeadMentionsCwd(c.tPath, pane.cwd))
+      || candidates.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd));
+    if (own) return own.id;
   } catch {}
   return null;
 }
@@ -578,13 +595,20 @@ function detectDevinSessionId(pane) {
     const candidates = fs.readdirSync(DEVIN_TRANSCRIPTS_DIR)
       .filter(f => f.endsWith('.json'))
       .map(f => {
+        const tPath = path.join(DEVIN_TRANSCRIPTS_DIR, f);
         let mtime = 0;
-        try { mtime = fs.statSync(path.join(DEVIN_TRANSCRIPTS_DIR, f)).mtimeMs; } catch {}
-        return { id: f.slice(0, -5), mtime };
+        try { mtime = fs.statSync(tPath).mtimeMs; } catch {}
+        return { id: f.slice(0, -5), mtime, tPath };
       })
-      .filter(c => c.mtime >= pane.createdAt - 2000 && !used.has(c.id))
+      .filter(c => !used.has(c.id))
       .sort((a, b) => b.mtime - a.mtime);
-    if (candidates.length) return candidates[0].id;
+    // Prefer transcripts that name this pane's cwd (devin embeds
+    // "Current workspace directories: <path> (cwd)" in the system step). The mtime
+    // window ranks, it does not exclude — a transcript naming this cwd is never a
+    // foreign workspace's session.
+    const own = candidates.find(c => c.mtime >= pane.createdAt - 2000 && fileHeadMentionsCwd(c.tPath, pane.cwd))
+      || candidates.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd));
+    if (own) return own.id;
   } catch {}
   return null;
 }
@@ -750,12 +774,21 @@ function restorePreviousSession(saved) {
     panes.delete(existing.id);
   }
   const usedContinue = new Set();
+  // --continue resumes the CLI's globally-latest session, so only allow it when the
+  // workspace had exactly ONE pane of that agent — otherwise it can grab a session
+  // that belongs to a sibling pane or a different workspace entirely.
+  const agentCounts = {};
+  for (const it of saved.panes) {
+    const a = it.agent && AGENTS[it.agent] ? it.agent
+      : (it.wasDevin ? 'devin' : (it.wasAgy || it.remoteControl ? 'agy' : null));
+    if (a) agentCounts[a] = (agentCounts[a] || 0) + 1;
+  }
   for (const item of saved.panes) {
     // Accept both the current schema (agent/sessionId) and the legacy one (wasAgy/conversationId/wasDevin/devinSessionId)
     const agent = item.agent && AGENTS[item.agent] ? item.agent
       : (item.wasDevin ? 'devin' : (item.wasAgy || item.remoteControl ? 'agy' : null));
     const sessionId = item.sessionId || item.devinSessionId || item.conversationId || null;
-    const shouldContinue = Boolean(agent && !sessionId && !usedContinue.has(agent));
+    const shouldContinue = Boolean(agent && !sessionId && !usedContinue.has(agent) && agentCounts[agent] === 1);
     if (shouldContinue) usedContinue.add(agent);
     createPane({
       role: item.role,

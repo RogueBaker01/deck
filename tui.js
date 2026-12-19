@@ -83,7 +83,7 @@ function lerpRgb(c1, c2, t) {
 }
 
 function syncPulseTimer() {
-  const active = Array.from(panes.values()).some(p => p.done || p.status === 'Waiting');
+  const active = Array.from(panes.values()).some(p => p.done || p.attention || p.status === 'Waiting');
   if (active && !pulseTimer) {
     pulseTimer = setInterval(() => {
       if (renderTimer) {
@@ -301,6 +301,8 @@ function render() {
   const waitingCount = paneList.filter(p => p.attention).length;
   const doneCount = paneList.filter(p => p.done).length;
   const alertCount = paneList.filter(p => p.status === 'Cancelled' || p.status === 'Background').length;
+  const standbyCount = paneList.filter(p => !p.done && (p.status === 'Ready' || p.status === 'Stopped')).length;
+  const runningCount = paneList.filter(p => p.status === 'Running').length;
 
   let out = '\x1b[?25l'; // hide cursor during paint
 
@@ -317,7 +319,9 @@ function render() {
   // 1. Topbar (Row 1)
   const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
                    (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '') +
-                   (alertCount > 0 ? bg(RGB.red, bold(` ${alertCount} attn `)) + ' ' : '');
+                   (standbyCount > 0 ? bg(RGB.orange, bold(` ${standbyCount} standby `)) + ' ' : '') +
+                   (alertCount > 0 ? bg(RGB.red, bold(` ${alertCount} attn `)) + ' ' : '') +
+                   (runningCount > 0 ? fg(RGB.muted, ` ${runningCount} running `) : '');
   const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${gridPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
   const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}${pageTxt}`;
   out += moveTo(1, 1) + bg(RGB.bgTop, trunc(topLeft, cols + 40));
@@ -337,13 +341,12 @@ function render() {
       : (st0 === 'Ready' || st0 === 'Stopped') ? '42;28;16'
       : isFocus ? RGB.bgActive : RGB.bgCard;
     const highlightColor = p.done ? donePulseRgb
-      : st0 === 'Waiting' ? waitPulseRgb
-      : (p.attention && st0 !== 'Cancelled' && st0 !== 'Background') ? RGB.blue
       : st0 === 'Cancelled' || st0 === 'Background' ? RGB.red
       : st0 === 'Ready' || st0 === 'Stopped' ? RGB.orange
+      : (st0 === 'Waiting' || p.attention) ? waitPulseRgb
       : null;
-    const bar = highlightColor ? fg(highlightColor, '┃') : fg(gColor, '┃');
-    const titleStr = `[${p.num}] ${p.role}`;
+    const bar = highlightColor ? fg(highlightColor, '┃') : (isFocus ? fg(RGB.focus, '┃') : fg(gColor, '┃'));
+    const titleStr = `${isFocus ? '▸ ' : ''}[${p.num}] ${p.role}`;
     const pillText = ` ${gMeta.label} `;
     const pill = bg(gColor, pillText);
     const innerW = sidebarW - 2;
@@ -442,13 +445,14 @@ function render() {
     const isFocus = pane.id === focusedId;
     const st = pane.status;
     const borderRgb = pane.done ? donePulseRgb
-      : st === 'Waiting' ? waitPulseRgb
       : (st === 'Cancelled' || st === 'Background') ? RGB.red
       : (st === 'Ready' || st === 'Stopped') ? RGB.orange
-      : pane.attention ? RGB.blue
+      : (st === 'Waiting' || pane.attention) ? waitPulseRgb
       : isFocus ? RGB.focus : RGB.border;
     const paintBorder = (s) => pane.done ? bg(doneBorderBg, fg(borderRgb, s)) : fg(borderRgb, s);
-    const ch = { tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│' };
+    const ch = isFocus
+      ? { tl: '╔', tr: '╗', bl: '╚', br: '╝', h: '═', v: '║' }
+      : { tl: '┏', tr: '┓', bl: '┗', br: '┛', h: '━', v: '┃' };
     const gColor = RGB[pane.group] || RGB.isolated;
     const gLabel = (GROUPS[pane.group] || GROUPS.isolated).label;
     const isScrolled = term.buffer.active.viewportY < term.buffer.active.baseY;
