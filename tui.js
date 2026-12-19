@@ -18,6 +18,7 @@ const RGB = {
   coral: '251;113;133',
   muted: '142;146;159',
   red: '239;68;68',
+  white: '226;232;240',
   orange: '249;115;22',
   border: '52;56;68',
   focus: '203;213;225',
@@ -319,7 +320,7 @@ function render() {
   // 1. Topbar (Row 1)
   const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
                    (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '') +
-                   (standbyCount > 0 ? bg(RGB.orange, bold(` ${standbyCount} standby `)) + ' ' : '') +
+                   (standbyCount > 0 ? bg(RGB.white, bold(` ${standbyCount} standby `)) + ' ' : '') +
                    (alertCount > 0 ? bg(RGB.red, bold(` ${alertCount} attn `)) + ' ' : '') +
                    (runningCount > 0 ? fg(RGB.muted, ` ${runningCount} running `) : '');
   const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${gridPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
@@ -338,11 +339,11 @@ function render() {
     const cardBg = p.done ? doneCardBg
       : st0 === 'Waiting' ? '18;26;44'
       : (st0 === 'Cancelled' || st0 === 'Background') ? '44;20;22'
-      : (st0 === 'Ready' || st0 === 'Stopped') ? '42;28;16'
+      : (st0 === 'Ready' || st0 === 'Stopped') ? '26;28;34'
       : isFocus ? RGB.bgActive : RGB.bgCard;
     const highlightColor = p.done ? donePulseRgb
       : st0 === 'Cancelled' || st0 === 'Background' ? RGB.red
-      : st0 === 'Ready' || st0 === 'Stopped' ? RGB.orange
+      : st0 === 'Ready' || st0 === 'Stopped' ? RGB.white
       : (st0 === 'Waiting' || p.attention) ? waitPulseRgb
       : null;
     const bar = highlightColor ? fg(highlightColor, '┃') : (isFocus ? fg(RGB.focus, '┃') : fg(gColor, '┃'));
@@ -358,8 +359,8 @@ function render() {
     const subTxt = p.subagents && p.subagents.length ? `↳ ${p.subagents.join(', ')}` : (p.lastLine || 'Ready');
     out += moveTo(sRow + 1, 1) + bar + bg(cardBg, fg(highlightColor || RGB.muted, trunc(subTxt, innerW))) + fg(RGB.border, '│');
     const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} queued` : '';
-    const stLabel = p.status === 'Ready' ? 'Standby' : p.status;
-    const metaTxt = `${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt} ${p.branch ? '· ' + p.branch : ''}`;
+    const stLabel = p.status === 'Ready' ? '' : p.status;
+    const metaTxt = `${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt}${stLabel || p.remoteControl || qTxt ? ' ' : ''}${p.branch ? '· ' + p.branch : ''}`.trim();
     out += moveTo(sRow + 2, 1) + bar + bg(cardBg, fg(RGB.muted, trunc(metaTxt, innerW))) + fg(RGB.border, '│');
     out += moveTo(sRow + 3, 1) + fg(highlightColor || RGB.border, '─'.repeat(sidebarW - 1) + '┤');
 
@@ -446,7 +447,7 @@ function render() {
     const st = pane.status;
     const borderRgb = pane.done ? donePulseRgb
       : (st === 'Cancelled' || st === 'Background') ? RGB.red
-      : (st === 'Ready' || st === 'Stopped') ? RGB.orange
+      : (st === 'Ready' || st === 'Stopped') ? RGB.white
       : (st === 'Waiting' || pane.attention) ? waitPulseRgb
       : isFocus ? RGB.focus : RGB.border;
     const paintBorder = (s) => pane.done ? bg(doneBorderBg, fg(borderRgb, s)) : fg(borderRgb, s);
