@@ -22,6 +22,9 @@ const BRAIN_DIRS = [
   path.join(os.homedir(), '.gemini', 'antigravity', 'brain')
 ];
 const DEVIN_TRANSCRIPTS_DIR = path.join(os.homedir(), '.local', 'share', 'devin', 'cli', 'transcripts');
+function devinLocksDir() {
+  return process.env.DECK_DEVIN_LOCKS_DIR || path.join(os.homedir(), '.local', 'share', 'devin', 'cli', 'session_locks');
+}
 const DEVIN_OSC_RE = /\](?:0|30);devin:/i;
 const DEVIN_CLOUD_URL_RE = /app\.devin\.ai\/sessions\/([A-Za-z0-9-]+)/i;
 const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
@@ -44,11 +47,16 @@ function stateFile() { return process.env.DECK_STATE_FILE || path.join(__dirname
 function instancesFile() { return process.env.DECK_INSTANCES_FILE || path.join(__dirname, '.deck-instances.json'); }
 function workspaceKey() { return process.env.DECK_WORKSPACE || process.cwd(); }
 
+// Workspaces the user deleted this run. Live panes keep re-saving every few
+// seconds — without this tombstone a deleted session resurrects on the next tick.
+const deletedWorkspaces = new Set();
+
 function deleteSavedSession(workspace) {
   try {
     const store = readSessionsStore();
     if (!store.workspaces[workspace]) return false;
     delete store.workspaces[workspace];
+    deletedWorkspaces.add(workspace);
     writeSessionsStore(store);
     return true;
   } catch {
@@ -588,7 +596,83 @@ function detectAgySessionId(pane) {
   return null;
 }
 
+// pid -> ppid map of the whole process table; one /proc sweep lets any number
+// of ancestry checks run in memory instead of walking files per lock.
+function procPpidMap() {
+  const map = new Map();
+  try {
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const stat = fs.readFileSync(`/proc/${d}/stat`, 'utf8');
+        const close = stat.lastIndexOf(')');
+        if (close === -1) continue;
+        const ppid = Number(stat.slice(close + 1).trim().split(' ')[1]);
+        if (ppid) map.set(Number(d), ppid);
+      } catch {}
+    }
+  } catch {}
+  return map;
+}
+
+// Walks the /proc ppid chain: true when `pid` descends from `ancestorPid`.
+// Proves which pane's shell spawned a given agent process.
+function isDescendantPid(pid, ancestorPid, ppids) {
+  const map = ppids || procPpidMap();
+  let cur = Number(pid);
+  const target = Number(ancestorPid);
+  if (!cur || !target) return false;
+  for (let hops = 0; hops < 64 && cur > 1; hops++) {
+    if (cur === target) return true;
+    const ppid = map.get(cur);
+    if (!ppid || ppid === cur) return false;
+    cur = ppid;
+  }
+  return false;
+}
+
+let devinProcScan = { at: 0, dir: '', locks: new Map(), ppids: new Map() };
+// pid -> sessionId for every devin session lock, plus a fresh process table;
+// memoized briefly so a save touching several panes scans once, not per pane.
+function devinProcScanData() {
+  const now = Date.now();
+  const dir = devinLocksDir();
+  if (devinProcScan.dir === dir && now - devinProcScan.at < 1000) return devinProcScan;
+  const locks = new Map();
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.lock')) continue;
+      const pid = Number(fs.readFileSync(path.join(dir, f), 'utf8').trim());
+      if (pid) locks.set(pid, f.slice(0, -5));
+    }
+  } catch {}
+  devinProcScan = { at: now, dir, locks, ppids: procPpidMap() };
+  return devinProcScan;
+}
+
+// Live pid holding a devin session's lock, or 0 when the session isn't running.
+// devin keeps session_locks/<id>.lock files containing the frontend's pid.
+function devinSessionLockPid(sessionId) {
+  try {
+    const pid = Number(fs.readFileSync(path.join(devinLocksDir(), `${sessionId}.lock`), 'utf8').trim());
+    if (pid) { try { process.kill(pid, 0); return pid; } catch {} }
+  } catch {}
+  return 0;
+}
+
 function detectDevinSessionId(pane) {
+  // Exact binding: the lock's pid descends from this pane's shell only when this
+  // pane actually owns that devin session — no guessing between sibling panes.
+  const shellPid = pane.proc && pane.proc.pid;
+  if (shellPid && fs.existsSync(devinLocksDir())) {
+    const { locks, ppids } = devinProcScanData();
+    for (const [lockPid, id] of locks) {
+      if (isDescendantPid(lockPid, shellPid, ppids)) return id;
+    }
+    // /proc works → a miss means no devin runs in this pane; never fall back to
+    // a transcript guess or we re-introduce the wrong-session bug.
+    if (ppids.size) return null;
+  }
   if (!fs.existsSync(DEVIN_TRANSCRIPTS_DIR)) return null;
   const used = usedSessionIds('devin');
   try {
@@ -733,7 +817,13 @@ function saveSessionState() {
   try {
     const snapshot = Array.from(panes.values()).map(p => {
       const agent = p.agent || detectAgentFromBuffer(p.buffer);
-      if (agent && !p.sessionId) p.sessionId = AGENTS[agent].sessionId(p);
+      // devin ids come from process-lock binding, so re-detecting is safe and
+      // keeps pace when a pane quits one session and opens another. Other agents
+      // use heuristics — those only run once to avoid churning the binding.
+      if (agent && (!p.sessionId || agent === 'devin')) {
+        const sid = AGENTS[agent].sessionId(p);
+        if (sid) p.sessionId = sid;
+      }
       return {
         role: p.role,
         cwd: p.cwd,
@@ -744,9 +834,18 @@ function saveSessionState() {
       };
     });
     if (snapshot.length > 0) {
+      // Key by where the panes actually run, not where deck was launched —
+      // restoring workspace X from a different cwd must update X's entry, not
+      // clobber the launch dir's own saved session.
+      const counts = {};
+      for (const p of snapshot) if (p.cwd) counts[p.cwd] = (counts[p.cwd] || 0) + 1;
+      const majorityCwd = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
+      const key = process.env.DECK_WORKSPACE || majorityCwd || workspaceKey();
       const store = readSessionsStore();
-      store.workspaces[workspaceKey()] = { savedAt: Date.now(), panes: snapshot };
-      store.lastWorkspace = workspaceKey();
+      if (!deletedWorkspaces.has(key)) {
+        store.workspaces[key] = { savedAt: Date.now(), panes: snapshot };
+        store.lastWorkspace = key;
+      }
       writeSessionsStore(store);
     }
   } catch {}
@@ -1324,4 +1423,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint, devinSessionLockPid, isDescendantPid, detectDevinSessionId };

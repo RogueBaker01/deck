@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
 const path = require('path');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta, devinSessionLockPid } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -51,7 +51,7 @@ let promptMode = null; // { kind: 'role'|'send', buffer: '', targetId }
 let pendingRestores = null; // [{ workspace, savedAt, panes }] saved sessions offered at startup
 let sessionPickIndex = 0;   // picker cursor: 0 = '+ New session', 1..n = saved sessions
 let sessionSearch = '';     // picker search filter
-let sessionDeleteWs = null; // workspace awaiting delete confirmation (y/n)
+let sessionDeleteWs = null; // { ws, at } — workspace awaiting delete confirmation (y/n)
 let lastPickerRect = null;  // last painted picker rect, erased when it moves/closes
 let statusBanner = '';
 let prefixArmed = false; // Ctrl+B pressed, waiting for the command key
@@ -247,7 +247,8 @@ function sessionPickerPanel(cols) {
     const cur = s.workspace === process.cwd() ? '*' : ' ';
     const name = (path.basename(s.workspace) || s.workspace).slice(0, 15).padEnd(15);
     const ageStr = age(s.savedAt).padStart(4);
-    const openTag = openByWs.has(s.workspace) ? fg(RGB.green, '· open') : '';
+    const openTag = openByWs.has(s.workspace) ? fg(RGB.green, '· open')
+      : s.panes.some(p => p.sessionId && devinSessionLockPid(p.sessionId)) ? fg(RGB.coral, '· busy') : '';
     items.push({ text: `${cur} ${name} ${String(s.panes.length).padStart(2)}p ${agents} ${ageStr} ${openTag}`, sel: sessionPickIndex === i + 1, s });
   });
   const selSess = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
@@ -258,7 +259,7 @@ function sessionPickerPanel(cols) {
         .concat(openPort ? [`already open on :${openPort} — switch to its tab instead?`] : [])
     : ['Start with a fresh Main Agent pane'];
   const footer = sessionDeleteWs
-    ? `Delete '${path.basename(sessionDeleteWs) || sessionDeleteWs}'? [y] yes · [n/esc] cancel`
+    ? `Delete '${path.basename(sessionDeleteWs.ws) || sessionDeleteWs.ws}'? [y] yes · [n/esc] cancel`
     : '↑↓ select · ⏎ resume · ^D del · esc new';
   const innerW = Math.min(
     Math.max(38, ...items.map(i => vlen(i.text) + 4), ...detail.map(d => Math.min(d.length + 2, 40)), footer.length + 2),
@@ -302,7 +303,6 @@ function render() {
   const waitingCount = paneList.filter(p => p.attention).length;
   const doneCount = paneList.filter(p => p.done).length;
   const alertCount = paneList.filter(p => p.status === 'Cancelled' || p.status === 'Background').length;
-  const standbyCount = paneList.filter(p => !p.done && (p.status === 'Ready' || p.status === 'Stopped')).length;
   const runningCount = paneList.filter(p => p.status === 'Running').length;
 
   let out = '\x1b[?25l'; // hide cursor during paint
@@ -318,10 +318,10 @@ function render() {
   }
 
   // 1. Topbar (Row 1)
-  const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
-                   (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '') +
-                   (standbyCount > 0 ? bg(RGB.white, bold(` ${standbyCount} standby `)) + ' ' : '') +
-                   (alertCount > 0 ? bg(RGB.red, bold(` ${alertCount} attn `)) + ' ' : '') +
+  const badge = (rgb, s) => bg(rgb, fg('17;19;24', bold(s)));
+  const alertTxt = (waitingCount > 0 ? badge(RGB.blue, ` ${waitingCount} waiting `) + ' ' : '') +
+                   (doneCount > 0 ? badge(RGB.green, ` ${doneCount} done `) + ' ' : '') +
+                   (alertCount > 0 ? badge(RGB.red, ` ${alertCount} attn `) + ' ' : '') +
                    (runningCount > 0 ? fg(RGB.muted, ` ${runningCount} running `) : '');
   const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${gridPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
   const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}${pageTxt}`;
@@ -464,15 +464,14 @@ function render() {
       : st === 'Waiting' ? '[WAITING]'
       : st === 'Cancelled' ? '[CANCELLED]'
       : st === 'Background' ? '[BACKGROUND]'
-      : st === 'Stopped' ? '[STOPPED]'
-      : st === 'Ready' ? '[STANDBY]' : '';
+      : st === 'Stopped' ? '[STOPPED]' : '';
     const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${pane.agent ? ` [${pane.agent}]` : ''}${stTag ? ' ' + stTag : ''}${isScrolled ? ' [HISTORY]' : ''} `;
     const topLine = ch.tl + hdrTxt.slice(0, innerW).padEnd(innerW, ch.h) + ch.tr;
     const restoreBorder = pane.done ? `\x1b[48;2;${doneBorderBg}m\x1b[38;2;${borderRgb}m` : `\x1b[38;2;${borderRgb}m`;
     let paintedTop = paintBorder(topLine)
       .replace(hdrGroup, fg(gColor, hdrGroup) + restoreBorder);
     if (stTag) {
-      paintedTop = paintedTop.replace(stTag, bg(borderRgb, bold(stTag)) + restoreBorder);
+      paintedTop = paintedTop.replace(stTag, bg(borderRgb, fg('17;19;24', bold(stTag))) + restoreBorder);
     }
     out += moveTo(r, c) + paintedTop;
 
@@ -499,7 +498,7 @@ function render() {
   }
   if (pendingRestores) {
     bottomTxt = sessionDeleteWs
-      ? ` Delete '${path.basename(sessionDeleteWs) || sessionDeleteWs}'? [y] confirm · [n/esc] cancel`
+      ? ` Delete '${path.basename(sessionDeleteWs.ws) || sessionDeleteWs.ws}'? [y] confirm · [n/esc] cancel`
       : ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · ^D del · esc new`;
   } else if (promptMode) {
     const label = promptMode.kind === 'role' ? 'New role: ' : 'Send to peer (role:message): ';
@@ -729,10 +728,9 @@ function handleKeyInput(buf) {
 
   // Saved-session picker (devin-style): ↑↓ navigate, ⏎ resume, type to filter, esc = new session
   if (pendingRestores) {
-    const q = sessionSearch.toLowerCase();
-    const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
-    const total = filtered.length + 1; // row 0 = '+ New session'
-    if (sessionPickIndex >= total) sessionPickIndex = 0;
+    // The registry can change under us (other deck instances, deletions) —
+    // re-read from disk on every key so the list is never stale.
+    pendingRestores = listSavedSessions();
     const pickNew = () => {
       pendingRestores = null;
       sessionPickIndex = 0;
@@ -746,22 +744,32 @@ function handleKeyInput(buf) {
     };
     const restore = (s) => {
       const count = restorePreviousSession({ savedAt: s.savedAt, panes: s.panes });
+      const busy = s.panes.filter(p => p.sessionId && devinSessionLockPid(p.sessionId)).length;
       pendingRestores = null;
       sessionPickIndex = 0;
       sessionSearch = '';
       sessionDeleteWs = null;
-      statusBanner = ` Session restored: ${s.workspace} (${count} panes).`;
+      statusBanner = ` Session restored: ${s.workspace} (${count} panes).` +
+        (busy ? ` Heads up: ${busy} devin session(s) still running elsewhere may refuse to resume.` : '');
       scheduleRender();
     };
+    if (!pendingRestores.length) { pickNew(); return; }
+    const q = sessionSearch.toLowerCase();
+    const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
+    const total = filtered.length + 1; // row 0 = '+ New session'
+    if (sessionPickIndex >= total) sessionPickIndex = 0;
     if (sessionDeleteWs) { // delete confirmation armed: [y] deletes, anything else cancels
-      const ws = sessionDeleteWs;
+      const armed = sessionDeleteWs;
+      // Swallow keys that rode in the same input batch as the ^D that armed this —
+      // without the window a fast typist confirms without ever seeing the prompt.
+      if (Date.now() - armed.at < 150) { scheduleRender(); return; }
       sessionDeleteWs = null;
       if (str === 'y' || str === 'Y') {
-        deleteSavedSession(ws);
-        pendingRestores = pendingRestores.filter(x => x.workspace !== ws);
-        sessionPickIndex = Math.min(sessionPickIndex, Math.max(0, filtered.length - 1));
-        statusBanner = ` Session deleted: ${ws}`;
-        if (pendingRestores.length === 0) { pickNew(); return; }
+        deleteSavedSession(armed.ws);
+        pendingRestores = listSavedSessions();
+        sessionPickIndex = 0;
+        statusBanner = ` Session deleted: ${armed.ws}`;
+        if (!pendingRestores.length) { pickNew(); return; }
       }
       scheduleRender();
       return;
@@ -775,7 +783,7 @@ function handleKeyInput(buf) {
     if (str === '\x1b') { pickNew(); return; }
     if (str === '\x04' || str === '\x1b[3~') { // Ctrl+D / Del — ask before deleting
       const s = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
-      if (s) { sessionDeleteWs = s.workspace; scheduleRender(); }
+      if (s) { sessionDeleteWs = { ws: s.workspace, at: Date.now() }; scheduleRender(); }
       return;
     }
     if (str === '\x7f' || str === '\b') { sessionSearch = sessionSearch.slice(0, -1); sessionPickIndex = 0; scheduleRender(); return; }

@@ -2,9 +2,10 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 process.env.DECK_NO_DEFAULT_PANE = '1';
 process.env.DECK_NO_STATE = '1';
-const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance } = require('./server');
+const { createPane, sendGroupMessage, findPane, swapPanes, restorePreviousSession, startServer, panes, GROUPS, commLog, scanModelUsage, formatModelName, formatCompactTokens, summarizeQuotaPayload, saveSessionState, listSavedSessions, loadPreviousSession, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, detectDevinSessionId, devinSessionLockPid, isDescendantPid } = require('./server');
 
 // 1. Default isolation check
 const pUsb = createPane({ role: 'Resetear USB', group: 'isolated' });
@@ -236,6 +237,43 @@ const remaining = listSavedSessions();
 assert.strictEqual(remaining.length, 1, 'only /dir/a deleted');
 assert.strictEqual(remaining[0].workspace, '/dir/b');
 assert.strictEqual(deleteSavedSession('/nope'), false, 'missing workspace is a no-op');
+
+// 8f. Entries key by the panes' majority cwd — restoring a workspace from a
+// different launch dir updates that workspace instead of clobbering cwd's own
+// entry; and a deleted workspace stays deleted while its panes are still live
+for (const p of panes.values()) p.kill();
+panes.clear();
+fs.mkdirSync('/tmp/deck-maj', { recursive: true });
+delete process.env.DECK_WORKSPACE;
+createPane({ role: 'maj-1', cwd: '/tmp/deck-maj', group: 'isolated' });
+createPane({ role: 'maj-2', cwd: '/tmp/deck-maj', group: 'isolated' });
+createPane({ role: 'solo', cwd: process.cwd(), group: 'isolated' });
+saveSessionState();
+store = readSessionsStore();
+assert.strictEqual(store.workspaces['/tmp/deck-maj'].panes.length, 3, 'session keyed by majority pane cwd');
+assert.ok(!store.workspaces[process.cwd()], 'launch cwd must not steal foreign panes');
+assert.strictEqual(deleteSavedSession('/tmp/deck-maj'), true);
+saveSessionState();
+assert.ok(!readSessionsStore().workspaces['/tmp/deck-maj'], 'deleted session must not resurrect while panes live');
+
+// 8g. devin session binding follows the session_locks pid, not transcript guessing
+if (fs.existsSync('/proc/self/stat')) {
+  const tmpLocks = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-locks-'));
+  process.env.DECK_DEVIN_LOCKS_DIR = tmpLocks;
+  const child = spawn('sleep', ['30']);
+  fs.writeFileSync(path.join(tmpLocks, 'bound-session.lock'), String(child.pid));
+  assert.strictEqual(isDescendantPid(child.pid, process.pid), true, 'spawned child descends from us');
+  assert.strictEqual(isDescendantPid(process.pid, child.pid), false, 'parent is not a descendant');
+  const shellPane = { proc: { pid: process.pid }, createdAt: Date.now(), cwd: '/nope' };
+  assert.strictEqual(detectDevinSessionId(shellPane), 'bound-session', 'lock pid under the pane shell binds its session');
+  const foreignPane = { proc: { pid: 999999 }, createdAt: Date.now(), cwd: '/nope' };
+  assert.strictEqual(detectDevinSessionId(foreignPane), null, 'unrelated shell gets no guessed session');
+  assert.strictEqual(devinSessionLockPid('bound-session'), child.pid, 'live lock pid reported');
+  assert.strictEqual(devinSessionLockPid('ghost-session'), 0, 'missing lock reports 0');
+  child.kill();
+  fs.rmSync(tmpLocks, { recursive: true, force: true });
+  delete process.env.DECK_DEVIN_LOCKS_DIR;
+}
 
 process.env.DECK_NO_STATE = '1';
 delete process.env.DECK_STATE_FILE;
