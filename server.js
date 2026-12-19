@@ -31,6 +31,15 @@ const OPENCODE_RE = /\bopencode\b/i;
 const QUOTA_FILE = path.join(__dirname, '.deck-quota.json');
 const MAX_SAVED_WORKSPACES = 25;
 
+// Mid-task interrupt signatures in PTY output (only trusted while a command is running).
+const CANCEL_RE = /(?:\^C\b|KeyboardInterrupt|interrupt(?:ed)? by user|cancel(?:led|ed) by user|SIGINT)/i;
+// Idle re-check for a genuinely pending decision. Bare input chevrons (>, ›, ❯) don't count:
+// an agent sitting at its input box is standby, not waiting.
+const DECISION_RE = /(\[y\/n\]|\(y\/n\)|yes\/no|\bconfirm|\ballow|\bapprove|waiting for|press enter|\?\s*$)/i;
+// Shell job-control lines: "[1] 12345" (launched &), "[1]+ Stopped" (Ctrl+Z), "[1]+ Done/Exit/…".
+const BG_JOB_START_RE = /\[(\d+)\]\s*\+?\s*Stopped|\[(\d+)\]\s+\d{2,}/g;
+const BG_JOB_DONE_RE = /\[(\d+)\]\s*[+\-]?\s*(?:Done|Exit(?:ed)?|Killed|Terminated)/g;
+
 function stateFile() { return process.env.DECK_STATE_FILE || path.join(__dirname, '.deck-state.json'); }
 function instancesFile() { return process.env.DECK_INSTANCES_FILE || path.join(__dirname, '.deck-instances.json'); }
 function workspaceKey() { return process.env.DECK_WORKSPACE || process.cwd(); }
@@ -526,6 +535,7 @@ function serializePane(p) {
     agent: p.agent || 'shell',
     lastLine: p.lastLine,
     subagents: p.subagents,
+    bgJobs: Array.from(p.bgJobs || []),
     queueLength: p.queue.length,
     createdAt: p.createdAt
   };
@@ -868,6 +878,7 @@ function createPane(opts = {}) {
     subagents: Array.isArray(opts.subagents) ? opts.subagents : [],
     buffer: '',
     queue: [],
+    bgJobs: new Set(),   // job numbers the shell reported running/stopped in background
     kittyKeys: false,      // inner app pushed kitty keyboard protocol (\x1b[>Nu) — forward CSI-u input raw
     modifyOtherKeys: 0,    // inner app pushed xterm modifyOtherKeys (\x1b[>4;Nm) — encode as CSI 27;mod;key~
     createdAt: Date.now(),
@@ -886,6 +897,7 @@ function createPane(opts = {}) {
       pane.notified = false;
       pane.hasCommand = false;
       pane.turnOutputBytes = 0;
+      if (pane.status === 'Cancelled') pane.status = 'Ready';
     },
     write: () => {},
     resize: () => {},
@@ -962,11 +974,29 @@ function createPane(opts = {}) {
       pane.subagents.push(subMatch[1]);
     }
 
+    if (pane.hasCommand && CANCEL_RE.test(clean)) {
+      pane.hasCommand = false;
+      pane.status = 'Cancelled';
+      pane.attention = false;
+    }
+    for (const m of clean.matchAll(BG_JOB_START_RE)) pane.bgJobs.add(m[1] || m[2]);
+    for (const m of clean.matchAll(BG_JOB_DONE_RE)) pane.bgJobs.delete(m[1]);
+
     clearTimeout(pane.idleTimer);
     pane.idleTimer = setTimeout(() => {
-      if (pane.status === 'Waiting') return;
+      const tail = stripAnsi(pane.buffer.slice(-3000)).split('\n').map(l => l.trim()).filter(Boolean).slice(-3);
+      const stillWaiting = tail.some(l => DECISION_RE.test(l) && !isShellPromptLine(l));
+      if (stillWaiting) {
+        if (pane.status === 'Waiting') return;
+        pane.status = 'Waiting';
+        pane.attention = true;
+        broadcastState();
+        return;
+      }
       const completedCommand = pane.hasCommand && pane.turnOutputBytes > 120;
-      pane.status = completedCommand ? 'Done' : 'Ready';
+      pane.status = pane.status === 'Cancelled' ? 'Cancelled'
+        : completedCommand ? 'Done'
+        : pane.bgJobs.size ? 'Background' : 'Ready';
       pane.done = completedCommand;
       pane.attention = false;
       if (completedCommand && !pane.notified) {

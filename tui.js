@@ -17,6 +17,8 @@ const RGB = {
   violet: '192;132;252',
   coral: '251;113;133',
   muted: '142;146;159',
+  red: '239;68;68',
+  orange: '249;115;22',
   border: '52;56;68',
   focus: '203;213;225',
   bgCard: '23;26;33',
@@ -81,7 +83,7 @@ function lerpRgb(c1, c2, t) {
 }
 
 function syncPulseTimer() {
-  const active = Array.from(panes.values()).some(p => p.done);
+  const active = Array.from(panes.values()).some(p => p.done || p.status === 'Waiting');
   if (active && !pulseTimer) {
     pulseTimer = setInterval(() => {
       if (renderTimer) {
@@ -293,10 +295,12 @@ function render() {
   syncPulseTimer();
   const pulseT = (Math.sin(Date.now() / 240) + 1) / 2;
   const donePulseRgb = lerpRgb([14, 54, 38], [74, 255, 178], pulseT);
+  const waitPulseRgb = lerpRgb([17, 30, 58], [96, 165, 250], pulseT);
   const doneCardBg = lerpRgb([23, 26, 33], [18, 60, 42], pulseT);
   const doneBorderBg = lerpRgb([17, 19, 24], [14, 48, 34], pulseT);
   const waitingCount = paneList.filter(p => p.attention).length;
   const doneCount = paneList.filter(p => p.done).length;
+  const alertCount = paneList.filter(p => p.status === 'Cancelled' || p.status === 'Background').length;
 
   let out = '\x1b[?25l'; // hide cursor during paint
 
@@ -312,7 +316,8 @@ function render() {
 
   // 1. Topbar (Row 1)
   const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
-                   (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '');
+                   (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '') +
+                   (alertCount > 0 ? bg(RGB.red, bold(` ${alertCount} attn `)) + ' ' : '');
   const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${gridPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
   const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}${pageTxt}`;
   out += moveTo(1, 1) + bg(RGB.bgTop, trunc(topLeft, cols + 40));
@@ -325,8 +330,18 @@ function render() {
     const gMeta = GROUPS[p.group] || GROUPS.isolated;
     const gColor = RGB[p.group] || RGB.isolated;
     const isFocus = p.id === focusedId;
-    const cardBg = p.done ? doneCardBg : isFocus ? RGB.bgActive : RGB.bgCard;
-    const highlightColor = p.done ? donePulseRgb : p.attention ? RGB.blue : null;
+    const st0 = p.status;
+    const cardBg = p.done ? doneCardBg
+      : st0 === 'Waiting' ? '18;26;44'
+      : (st0 === 'Cancelled' || st0 === 'Background') ? '44;20;22'
+      : (st0 === 'Ready' || st0 === 'Stopped') ? '42;28;16'
+      : isFocus ? RGB.bgActive : RGB.bgCard;
+    const highlightColor = p.done ? donePulseRgb
+      : st0 === 'Waiting' ? waitPulseRgb
+      : (p.attention && st0 !== 'Cancelled' && st0 !== 'Background') ? RGB.blue
+      : st0 === 'Cancelled' || st0 === 'Background' ? RGB.red
+      : st0 === 'Ready' || st0 === 'Stopped' ? RGB.orange
+      : null;
     const bar = highlightColor ? fg(highlightColor, '┃') : fg(gColor, '┃');
     const titleStr = `[${p.num}] ${p.role}`;
     const pillText = ` ${gMeta.label} `;
@@ -340,7 +355,8 @@ function render() {
     const subTxt = p.subagents && p.subagents.length ? `↳ ${p.subagents.join(', ')}` : (p.lastLine || 'Ready');
     out += moveTo(sRow + 1, 1) + bar + bg(cardBg, fg(highlightColor || RGB.muted, trunc(subTxt, innerW))) + fg(RGB.border, '│');
     const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} queued` : '';
-    const metaTxt = `${p.status}${p.remoteControl ? '·RC' : ''}${qTxt} ${p.branch ? '· ' + p.branch : ''}`;
+    const stLabel = p.status === 'Ready' ? 'Standby' : p.status;
+    const metaTxt = `${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt} ${p.branch ? '· ' + p.branch : ''}`;
     out += moveTo(sRow + 2, 1) + bar + bg(cardBg, fg(RGB.muted, trunc(metaTxt, innerW))) + fg(RGB.border, '│');
     out += moveTo(sRow + 3, 1) + fg(highlightColor || RGB.border, '─'.repeat(sidebarW - 1) + '┤');
 
@@ -424,25 +440,34 @@ function render() {
     }
 
     const isFocus = pane.id === focusedId;
-    const borderRgb = pane.done ? donePulseRgb : pane.attention ? RGB.blue : isFocus ? RGB.focus : RGB.border;
+    const st = pane.status;
+    const borderRgb = pane.done ? donePulseRgb
+      : st === 'Waiting' ? waitPulseRgb
+      : (st === 'Cancelled' || st === 'Background') ? RGB.red
+      : (st === 'Ready' || st === 'Stopped') ? RGB.orange
+      : pane.attention ? RGB.blue
+      : isFocus ? RGB.focus : RGB.border;
     const paintBorder = (s) => pane.done ? bg(doneBorderBg, fg(borderRgb, s)) : fg(borderRgb, s);
-    const ch = pane.done
-      ? { tl: '┏', tr: '┓', bl: '┗', br: '┛', h: '━', v: '┃' }
-      : { tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│' };
+    const ch = { tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│' };
     const gColor = RGB[pane.group] || RGB.isolated;
     const gLabel = (GROUPS[pane.group] || GROUPS.isolated).label;
     const isScrolled = term.buffer.active.viewportY < term.buffer.active.baseY;
 
     const hdrPrefix = ` [${pane.num}] ${pane.role} `;
     const hdrGroup = `(${gLabel})`;
-    const doneTag = pane.done ? ' [DONE]' : '';
-    const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${pane.agent ? ` [${pane.agent}]` : ''}${doneTag}${isScrolled ? ' [HISTORY]' : ''} `;
+    const stTag = pane.done ? '[DONE]'
+      : st === 'Waiting' ? '[WAITING]'
+      : st === 'Cancelled' ? '[CANCELLED]'
+      : st === 'Background' ? '[BACKGROUND]'
+      : st === 'Stopped' ? '[STOPPED]'
+      : st === 'Ready' ? '[STANDBY]' : '';
+    const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${pane.agent ? ` [${pane.agent}]` : ''}${stTag ? ' ' + stTag : ''}${isScrolled ? ' [HISTORY]' : ''} `;
     const topLine = ch.tl + hdrTxt.slice(0, innerW).padEnd(innerW, ch.h) + ch.tr;
     const restoreBorder = pane.done ? `\x1b[48;2;${doneBorderBg}m\x1b[38;2;${borderRgb}m` : `\x1b[38;2;${borderRgb}m`;
     let paintedTop = paintBorder(topLine)
       .replace(hdrGroup, fg(gColor, hdrGroup) + restoreBorder);
-    if (doneTag) {
-      paintedTop = paintedTop.replace(doneTag, bg(donePulseRgb, bold(' DONE ')) + restoreBorder);
+    if (stTag) {
+      paintedTop = paintedTop.replace(stTag, bg(borderRgb, bold(stTag)) + restoreBorder);
     }
     out += moveTo(r, c) + paintedTop;
 
