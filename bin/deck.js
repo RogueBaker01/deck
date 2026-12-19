@@ -49,6 +49,14 @@ async function isDaemonUp() {
   }
 }
 
+// 'a'/'B'/'Group C'/... -> 'A'..'D' | 'isolated'; null if not a valid group
+function normGroupId(g) {
+  const s = String(g || '').trim().toLowerCase().replace(/^group[-_\s]*/, '');
+  if (s === 'isolated' || s === 'aislado' || s === '') return 'isolated';
+  const up = s.toUpperCase();
+  return ['A', 'B', 'C', 'D'].includes(up) ? up : null;
+}
+
 function hasBinary(name) {
   try {
     execFileSync('sh', ['-c', `command -v ${name}`], { stdio: 'ignore' });
@@ -219,11 +227,13 @@ async function main() {
       : undefined;
 
     const role = roleIdx !== -1 ? args[roleIdx + 1] : (args[1] && !args[1].startsWith('--') ? args[1] : undefined);
-    const group = groupIdx !== -1 ? args[groupIdx + 1] : (process.env.DECK_GROUP || 'isolated');
+    const group = groupIdx !== -1 ? normGroupId(args[groupIdx + 1]) : (process.env.DECK_GROUP || 'isolated');
+    if (group === null) { console.error(`Invalid group "${args[groupIdx + 1]}" — use A, B, C, D or isolated.`); process.exit(1); }
     const cwd = cwdIdx !== -1 ? path.resolve(args[cwdIdx + 1]) : process.cwd();
     const prompt = promptIdx !== -1 ? args[promptIdx + 1] : undefined;
 
     const res = await apiRequest('POST', '/api/panes', { role, group, cwd, prompt, agent, remoteControl: rc });
+    if (!res.ok) { console.error(res.error); process.exit(1); }
     console.log(`Pane created: [${res.pane.num}] ${res.pane.role} (${res.pane.groupMeta.label})`);
     return;
   }
@@ -242,23 +252,28 @@ async function main() {
     if (cmd === 'isolate') {
       const target = args[1] || process.env.DECK_PANE_ID || '1';
       const res = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { group: 'isolated' });
+      if (!res.ok) { console.error(res.error); process.exit(1); }
       console.log(`Pane [${res.pane?.role || target}] set to Isolated mode.`);
       return;
     }
     if (cmd === 'link' && args.length >= 3) {
       const p1 = args[1];
       const p2 = args[2];
-      const grp = (args[3] || 'A').toUpperCase();
-      await apiRequest('PATCH', `/api/panes/${encodeURIComponent(p1)}`, { group: grp });
-      await apiRequest('PATCH', `/api/panes/${encodeURIComponent(p2)}`, { group: grp });
+      const grp = normGroupId(args[3] || 'A');
+      if (grp === null || grp === 'isolated') { console.error(`Invalid group "${args[3]}" — use A, B, C or D.`); process.exit(1); }
+      for (const target of [p1, p2]) {
+        const r = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { group: grp });
+        if (!r.ok) { console.error(`Link failed for "${target}": ${r.error}`); process.exit(1); }
+      }
       console.log(`Linked "${p1}" and "${p2}" in Group ${grp}.`);
       return;
     }
     const target = args.length > 2 ? args[1] : (process.env.DECK_PANE_ID || '1');
-    const grp = (args.length > 2 ? args[2] : args[1] || 'isolated');
-    const normGroup = grp.toLowerCase() === 'isolated' || grp.toLowerCase() === 'aislado' ? 'isolated' : grp.toUpperCase();
-    const res = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { group: normGroup });
-    console.log(`Group updated: [${res.pane?.role}] -> ${res.pane?.groupMeta?.label}`);
+    const grp = normGroupId(args.length > 2 ? args[2] : args[1] || 'isolated');
+    if (grp === null) { console.error(`Invalid group — use A, B, C, D or isolated.`); process.exit(1); }
+    const res = await apiRequest('PATCH', `/api/panes/${encodeURIComponent(target)}`, { group: grp });
+    if (!res.ok) { console.error(res.error); process.exit(1); }
+    console.log(`Group updated: [${res.pane.role}] -> ${res.pane.groupMeta.label}`);
     return;
   }
 
