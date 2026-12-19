@@ -31,7 +31,7 @@ Agent type gets auto-detected from PTY output, so if you run `claude` by hand in
 
 ## What it does
 
-- **Grid + sidebar.** Up to 4 visible panes, cards on the left with role, group, status (`Running`/`Waiting`/`Done`), last output line, agent badge, git branch.
+- **Grid + sidebar.** Panes render 4 at a time in the grid — beyond that they're paged (`Ctrl+B [`/`]` flips pages, and the page follows whatever pane you focus). The sidebar always lists every pane, with role, group, status (`Running`/`Waiting`/`Done`), last output line, agent badge, git branch.
 - **It pings you.** Green pulsing border + desktop notification (`ai-notify`) when an agent finishes; blue border when it's waiting for confirmation. Mouse wheel scrolls each pane's history.
 - **Isolated by default.** Panes can't talk to each other until you put them in a color group (A–D). Then `deck send <role> "msg"` types a message straight into the other pane's PTY — or queues it while it's busy — so agents in a group can coordinate on their own.
 - **Sessions survive restarts — per workspace.** State goes to `.deck-state.json`, which keeps a registry of sessions keyed by the folder where you ran `deck open`. On reopen you get a searchable picker panel (top-right): type to filter, `↑↓` to select, `⏎` resumes that workspace's panes, `Ctrl+D`/`Del` deletes the selected saved session (asks `y`/`n` first), or pick `+ New session` / `esc` to start fresh. Sessions whose workspace already has a deck running are tagged `· open` so you don't open two on the same folder. Working in a different folder never clobbers another folder's session. It even finds each agent's session id (claude's `.jsonl` files, devin's transcripts, opencode's sqlite db, agy's brain dir) and resumes with the right flag.
@@ -65,7 +65,7 @@ Everything hangs off a tmux-style prefix: hit `Ctrl+B`, let go, then the key.
 t  terminal        d  devin         v  devin --cloud
 a  agy             r  agy-RC        c  claude    o  opencode
 g  cycle group     n  rename        x  close pane
-1-9  jump to pane  q  save & quit   ?  help overlay
+1-9  jump to pane  [ ] flip page    q  save & quit   ?  help overlay
 ```
 
 `Ctrl+B` twice sends a literal `^B` to the pane. `Tab`/`Shift+Tab`/`Alt+Tab` switch panes, `Ctrl+Q` saves and quits — no prefix needed for those.

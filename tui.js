@@ -35,6 +35,15 @@ const trunc = (s, n) => {
 
 const xterms = new Map(); // id -> Terminal
 let focusedId = null;
+let gridPage = 0; // grid shows PANES_PER_PAGE panes at a time; page follows focus
+const PANES_PER_PAGE = 4;
+function setFocused(id) {
+  focusedId = id;
+  if (id) {
+    const idx = Array.from(panes.keys()).indexOf(id);
+    if (idx >= 0) gridPage = Math.floor(idx / PANES_PER_PAGE);
+  }
+}
 let promptMode = null; // { kind: 'role'|'send', buffer: '', targetId }
 let pendingRestores = null; // [{ workspace, savedAt, panes }] saved sessions offered at startup
 let sessionPickIndex = 0;   // picker cursor: 0 = '+ New session', 1..n = saved sessions
@@ -116,13 +125,15 @@ events.on('state', () => {
   }
   if (!focusedId || !panes.has(focusedId)) {
     const first = panes.keys().next();
-    focusedId = first.done ? null : first.value;
+    setFocused(first.done ? null : first.value);
   }
   scheduleRender();
 });
 
 function computeGridLayout(paneList, x0, y0, totalW, totalH) {
-  const visible = paneList.slice(0, 4);
+  const maxPage = Math.max(0, Math.ceil(paneList.length / PANES_PER_PAGE) - 1);
+  if (gridPage > maxPage) gridPage = maxPage;
+  const visible = paneList.slice(gridPage * PANES_PER_PAGE, gridPage * PANES_PER_PAGE + PANES_PER_PAGE);
   const n = visible.length;
   if (n === 0) return [];
   if (n === 1) return [{ pane: visible[0], r: y0, c: x0, w: totalW, h: totalH }];
@@ -302,7 +313,8 @@ function render() {
   // 1. Topbar (Row 1)
   const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
                    (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '');
-  const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}`;
+  const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${gridPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
+  const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}${pageTxt}`;
   out += moveTo(1, 1) + bg(RGB.bgTop, trunc(topLeft, cols + 40));
 
   // 2. Sidebar (Cols 1..sidebarW, Rows 2..rows-1)
@@ -453,7 +465,7 @@ function render() {
   // 4. Bottom Status / Prompt Bar (Row rows)
   let bottomTxt = statusBanner || ' Isolated by default · Click or Tab to switch focus · Ctrl+B ? for all keys';
   if (prefixArmed) {
-    bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · q quit · ? help';
+    bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · [ ] page · q quit · ? help';
   }
   if (pendingRestores) {
     bottomTxt = sessionDeleteWs
@@ -470,7 +482,8 @@ function render() {
       '   t +terminal   d +devin    v +devin --cloud',
       '   a +agy        r +agy-RC   c +claude   o +opencode',
       '   g cycle group   n rename   x close pane',
-      '   1-9 jump to pane   q save & quit   ? this help',
+      '   1-9 jump to pane   [ ] flip page (panes beyond 4)',
+      '   q save & quit   ? this help',
       '',
       ' Ctrl+B Ctrl+B  sends a literal ^B to the pane',
       ' Tab / Shift+Tab  switch pane · wheel scroll · Ctrl+Q quit'
@@ -552,7 +565,7 @@ function handleMouse(str) {
           const targetBox = col >= lastLayout.gridX && lastGridBoxes.find(b => col >= b.c && col < b.c + b.w && row >= b.r && row < b.r + b.h);
           const targetId = targetCard ? targetCard.id : (targetBox ? targetBox.id : null);
           if (targetId && targetId !== dragState.paneId && swapPanes(dragState.paneId, targetId)) {
-            focusedId = dragState.paneId;
+            setFocused(dragState.paneId);
             statusBanner = ' Pane reordered';
             scheduleRender();
           }
@@ -585,7 +598,7 @@ function handleMouse(str) {
 
     for (const card of lastSidebarCards) {
       if (row >= card.rStart && row <= card.rEnd && col < lastLayout.sidebarW) {
-        focusedId = card.id;
+        setFocused(card.id);
         dragState = { kind: 'move-pane', paneId: card.id, startCol: col, startRow: row, moved: false };
         const p = panes.get(focusedId);
         if (p) {
@@ -603,7 +616,7 @@ function handleMouse(str) {
     }
     for (const box of lastGridBoxes) {
       if (col >= box.c && col < box.c + box.w && row >= box.r && row < box.r + box.h) {
-        focusedId = box.id;
+        setFocused(box.id);
         if (row === box.r && !(col >= box.hdrGroupStart && col <= box.hdrGroupEnd)) {
           dragState = { kind: 'move-pane', paneId: box.id, startCol: col, startRow: row, moved: false };
         }
@@ -776,7 +789,7 @@ function handleKeyInput(buf) {
     prefixArmed = false;
     const spawn = (role, opts = {}) => {
       const p = createPane({ role, cwd: process.cwd(), group: 'isolated', ...opts });
-      focusedId = p.id;
+      setFocused(p.id);
     };
     const focused = panes.get(focusedId);
     switch (str) {
@@ -802,10 +815,17 @@ function handleKeyInput(buf) {
         break;
       case 'q': cleanupAndExit(); return;
       case '?': case 'h': showHelp = true; break;
+      case '[': case ']': { // flip to previous / next grid page (focus its first pane)
+        const ids = Array.from(panes.keys());
+        const maxPage = Math.max(0, Math.ceil(ids.length / PANES_PER_PAGE) - 1);
+        const target = ids[Math.min(maxPage, Math.max(0, gridPage + (str === ']' ? 1 : -1))) * PANES_PER_PAGE];
+        if (target !== undefined) setFocused(target);
+        break;
+      }
       case '\x02': if (focused) focused.write('\x02'); return; // Ctrl+B Ctrl+B sends a literal ^B
       default: {
         const jump = Array.from(panes.values()).find(pp => pp.num === Number(str));
-        if (jump) { focusedId = jump.id; jump.clearAlerts(); }
+        if (jump) { setFocused(jump.id); jump.clearAlerts(); }
         else if (str !== '\x1b') statusBanner = ' Unknown prefix command (Ctrl+B ? for help)';
         break;
       }
@@ -818,7 +838,7 @@ function handleKeyInput(buf) {
     const keys = Array.from(panes.keys());
     if (keys.length > 1) {
       const step = str === '\x1b[Z' ? -1 : 1;
-      focusedId = keys[(keys.indexOf(focusedId) + step + keys.length) % keys.length];
+      setFocused(keys[(keys.indexOf(focusedId) + step + keys.length) % keys.length]);
       const p = panes.get(focusedId);
       if (p) p.clearAlerts();
       scheduleRender();
