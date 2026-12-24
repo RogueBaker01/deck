@@ -331,6 +331,134 @@ function scanModelUsage(opts = {}) {
   return res;
 }
 
+// Per-pane token usage, parsed from the session transcript bound to each pane
+// and cached by transcript mtime so serializePane stays cheap on broadcasts.
+const paneUsageCache = new Map(); // paneId -> { key, stamp, usage }
+const OPENCODE_USAGE_REFRESH_MS = 4000;
+
+function paneTranscriptPath(pane) {
+  if (!pane.sessionId) return null;
+  if (pane.agent === 'agy') {
+    for (const brainDir of BRAIN_DIRS) {
+      const t = path.join(brainDir, pane.sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (fs.existsSync(t)) return t;
+    }
+  } else if (pane.agent === 'devin' || pane.agent === 'devin-cloud') {
+    const t = path.join(DEVIN_TRANSCRIPTS_DIR, `${pane.sessionId}.json`);
+    if (fs.existsSync(t)) return t;
+  } else if (pane.agent === 'claude') {
+    const t = path.join(CLAUDE_PROJECTS_DIR, pane.cwd.replace(/\//g, '-'), `${pane.sessionId}.jsonl`);
+    if (fs.existsSync(t)) return t;
+  }
+  return null;
+}
+
+function readAgyUsage(tPath) {
+  const u = { in: 0, out: 0, cache: 0, turns: 0 };
+  try {
+    for (const line of fs.readFileSync(tPath, 'utf8').split('\n')) {
+      if (!line.includes('"model"')) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (!e || !e.model) continue;
+      u.turns += 1;
+      u.in += Number(e.input_tokens || 0);
+      u.out += Number(e.output_tokens || 0);
+      u.cache += Number(e.cache_read_tokens || 0);
+    }
+  } catch { return null; }
+  return u.turns ? u : null;
+}
+
+function readDevinUsage(tPath) {
+  try {
+    const d = JSON.parse(fs.readFileSync(tPath, 'utf8'));
+    const fm = d && d.final_metrics;
+    if (fm) {
+      return {
+        in: Number(fm.total_prompt_tokens || 0),
+        out: Number(fm.total_completion_tokens || 0),
+        cache: Number(fm.total_cached_tokens || 0),
+        turns: Number(fm.total_steps || 0)
+      };
+    }
+    const u = { in: 0, out: 0, cache: 0, turns: 0 };
+    for (const s of d.steps || []) {
+      if (!s.metrics) continue;
+      u.turns += 1;
+      u.in += Number(s.metrics.prompt_tokens || 0);
+      u.out += Number(s.metrics.completion_tokens || 0);
+    }
+    return u.turns ? u : null;
+  } catch { return null; }
+}
+
+function readClaudeUsage(tPath) {
+  const u = { in: 0, out: 0, cache: 0, turns: 0 };
+  try {
+    for (const line of fs.readFileSync(tPath, 'utf8').split('\n')) {
+      if (!line.includes('"usage"')) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      const us = e && e.message && e.message.usage;
+      if (!us) continue;
+      u.turns += 1;
+      u.in += Number(us.input_tokens || 0) + Number(us.cache_creation_input_tokens || 0);
+      u.out += Number(us.output_tokens || 0);
+      u.cache += Number(us.cache_read_input_tokens || 0);
+    }
+  } catch { return null; }
+  return u.turns ? u : null;
+}
+
+function readOpencodeUsage(sessionId) {
+  try {
+    const sid = String(sessionId).replace(/'/g, "''");
+    const out = execSync(
+      `sqlite3 "file:${OPENCODE_DB}?mode=ro" "SELECT data FROM message WHERE session_id = '${sid}' AND data LIKE '%"tokens"%'"`,
+      { timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
+    ).toString();
+    const u = { in: 0, out: 0, cache: 0, turns: 0 };
+    for (const line of out.split('\n')) {
+      if (!line.trim()) continue;
+      let d;
+      try { d = JSON.parse(line); } catch { continue; }
+      const t = d && d.tokens;
+      if (!t) continue;
+      u.turns += 1;
+      u.in += Number(t.input || 0);
+      u.out += Number(t.output || 0) + Number(t.reasoning || 0);
+      u.cache += Number(t.cache && t.cache.read || 0) + Number(t.cache && t.cache.write || 0);
+    }
+    return u.turns ? u : null;
+  } catch { return null; }
+}
+
+function paneUsage(pane) {
+  if (!pane.sessionId) return null;
+  const now = Date.now();
+  const cached = paneUsageCache.get(pane.id);
+
+  if (pane.agent === 'opencode') {
+    if (!fs.existsSync(OPENCODE_DB)) return null;
+    if (cached && cached.key === pane.sessionId && now - cached.stamp < OPENCODE_USAGE_REFRESH_MS) return cached.usage;
+    const usage = readOpencodeUsage(pane.sessionId);
+    paneUsageCache.set(pane.id, { key: pane.sessionId, stamp: now, usage });
+    return usage;
+  }
+
+  const tPath = paneTranscriptPath(pane);
+  if (!tPath) return null;
+  let mtime = 0;
+  try { mtime = fs.statSync(tPath).mtimeMs; } catch { return null; }
+  if (cached && cached.key === tPath && cached.stamp === mtime) return cached.usage;
+  const usage = pane.agent === 'agy' ? readAgyUsage(tPath)
+    : pane.agent === 'claude' ? readClaudeUsage(tPath)
+    : readDevinUsage(tPath);
+  paneUsageCache.set(pane.id, { key: tPath, stamp: mtime, usage });
+  return usage;
+}
+
 let cachedQuotaState = null;
 let lastQuotaFetchAt = 0;
 let quotaFetchInFlight = false;
@@ -543,6 +671,8 @@ function serializePane(p) {
     agent: p.agent || 'shell',
     lastLine: p.lastLine,
     subagents: p.subagents,
+    usage: paneUsage(p),
+    outputBytes: p.outputBytes,
     bgJobs: Array.from(p.bgJobs || []),
     queueLength: p.queue.length,
     createdAt: p.createdAt
@@ -1423,4 +1553,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint, devinSessionLockPid, isDescendantPid, detectDevinSessionId };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, paneUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint, devinSessionLockPid, isDescendantPid, detectDevinSessionId };

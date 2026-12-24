@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
 const path = require('path');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta, devinSessionLockPid } = require('./server');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta, devinSessionLockPid, formatCompactTokens, paneUsage } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -35,6 +35,14 @@ const trunc = (s, n) => {
   const str = String(s || '');
   return str.length > n ? str.slice(0, Math.max(0, n - 1)) + '…' : str.padEnd(n, ' ');
 };
+
+// Agent panes show session tokens (⚡in+out); plain shells show bytes written.
+function usageTag(p) {
+  const u = paneUsage(p);
+  if (u && (u.in || u.out)) return `⚡${formatCompactTokens(u.in + u.out)}`;
+  if (!p.agent && p.outputBytes) return `${formatCompactTokens(p.outputBytes)}B`;
+  return '';
+}
 
 const xterms = new Map(); // id -> Terminal
 let focusedId = null;
@@ -360,7 +368,8 @@ function render() {
     out += moveTo(sRow + 1, 1) + bar + bg(cardBg, fg(highlightColor || RGB.muted, trunc(subTxt, innerW))) + fg(RGB.border, '│');
     const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} queued` : '';
     const stLabel = p.status === 'Ready' ? '' : p.status;
-    const metaTxt = `${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt}${stLabel || p.remoteControl || qTxt ? ' ' : ''}${p.branch ? '· ' + p.branch : ''}`.trim();
+    const uTxt = usageTag(p);
+    const metaTxt = (`${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt}${stLabel || p.remoteControl || qTxt ? ' ' : ''}${p.branch ? '· ' + p.branch : ''}` + (uTxt ? ` · ${uTxt}` : '')).trim();
     out += moveTo(sRow + 2, 1) + bar + bg(cardBg, fg(RGB.muted, trunc(metaTxt, innerW))) + fg(RGB.border, '│');
     out += moveTo(sRow + 3, 1) + fg(highlightColor || RGB.border, '─'.repeat(sidebarW - 1) + '┤');
 

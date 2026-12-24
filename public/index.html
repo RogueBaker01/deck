@@ -487,6 +487,21 @@
       }, 60);
     }
 
+    function fmtCompact(n) {
+      const num = Number(n || 0);
+      if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+      if (num >= 1_000) return (num / 1_000).toFixed(num >= 100_000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+      return String(num);
+    }
+
+    // Agent panes show session tokens (⚡in+out); plain shells show bytes written.
+    function usageTag(p) {
+      const u = p.usage;
+      if (u && (u.in || u.out)) return `⚡${fmtCompact(u.in + u.out)}`;
+      if (p.agent === 'shell' && p.outputBytes) return `${fmtCompact(p.outputBytes)}B`;
+      return '';
+    }
+
     function renderUI() {
       // Top alert counter
       const waitingCount = state.panes.filter(p => p.attention).length;
@@ -528,7 +543,7 @@
           <div class="card-preview">${p.lastLine || 'Ready'}</div>
           ${subsHtml}
           <div class="card-meta">
-            <span><span class="status-dot status-${p.status}"></span>${p.status}${p.remoteControl ? ' · RC' : ''}</span>
+            <span><span class="status-dot status-${p.status}"></span>${p.status}${p.remoteControl ? ' · RC' : ''}${usageTag(p) ? ' · ' + usageTag(p) : ''}</span>
             <span title="${p.cwd}">${gitAndPath.slice(0, 26)}</span>
           </div>
         `;
