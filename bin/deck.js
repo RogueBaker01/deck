@@ -16,7 +16,7 @@ function persistAgyQuotaEndpoint() {
   try {
     let prev = {};
     if (fs.existsSync(QUOTA_FILE)) prev = JSON.parse(fs.readFileSync(QUOTA_FILE, 'utf8'));
-    fs.writeFileSync(QUOTA_FILE, JSON.stringify({ ...prev, lsAddress, csrfToken }, null, 2));
+    fs.writeFileSync(QUOTA_FILE, JSON.stringify({ ...prev, lsAddress, csrfToken }, null, 2), { mode: 0o600 });
   } catch {}
   return { lsAddress, csrfToken };
 }
@@ -125,7 +125,7 @@ function focusDeckTab() {
 
 function launchTerminalTUI() {
   const tuiPath = path.join(__dirname, '..', 'tui.js');
-  // If invoked interactively directly from a user shell (not captured by agy tool), run TUI inline
+  // Invoked from a user shell (not captured by the agy tool): run the TUI inline
   if (process.stdout.isTTY && process.stdin.isTTY && !process.argv.includes('--tab')) {
     require(tuiPath);
     return;

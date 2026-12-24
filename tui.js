@@ -36,14 +36,6 @@ const trunc = (s, n) => {
   return str.length > n ? str.slice(0, Math.max(0, n - 1)) + '…' : str.padEnd(n, ' ');
 };
 
-// Agent panes show session tokens (in+out); plain shells show bytes written.
-function usageTag(p) {
-  const u = paneUsage(p);
-  if (u && (u.in || u.out)) return `${formatCompactTokens(u.in + u.out)} tok`;
-  if (!p.agent && p.outputBytes) return `${formatCompactTokens(p.outputBytes)}B`;
-  return '';
-}
-
 const xterms = new Map(); // id -> Terminal
 let focusedId = null;
 let gridPage = 0; // grid shows PANES_PER_PAGE panes at a time; page follows focus
@@ -331,7 +323,10 @@ function render() {
                    (doneCount > 0 ? badge(RGB.green, ` ${doneCount} done `) + ' ' : '') +
                    (alertCount > 0 ? badge(RGB.red, ` ${alertCount} attn `) + ' ' : '') +
                    (runningCount > 0 ? fg(RGB.muted, ` ${runningCount} running `) : '');
-  const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${gridPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
+  // computeGridLayout clamps gridPage too, but pageTxt renders first — clamp here
+  // so the indicator never shows a stale page the frame a pane closes.
+  const effPage = Math.min(gridPage, Math.max(0, Math.ceil(paneList.length / PANES_PER_PAGE) - 1));
+  const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${effPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
   const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}${pageTxt}`;
   out += moveTo(1, 1) + bg(RGB.bgTop, trunc(topLeft, cols + 40));
 
@@ -359,7 +354,7 @@ function render() {
     const pillText = ` ${gMeta.label} `;
     const pill = bg(gColor, pillText);
     const innerW = sidebarW - 2;
-    const padTitle = Math.max(1, innerW - gMeta.label.length - 3);
+    const padTitle = Math.max(1, innerW - gMeta.label.length - 2); // title + pill (" x ") must fill innerW or the right border shifts left
     const pillColStart = 2 + padTitle;
     const pillColEnd = pillColStart + pillText.length - 1;
 
@@ -368,8 +363,7 @@ function render() {
     out += moveTo(sRow + 1, 1) + bar + bg(cardBg, fg(highlightColor || RGB.muted, trunc(subTxt, innerW))) + fg(RGB.border, '│');
     const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} queued` : '';
     const stLabel = p.status === 'Ready' ? '' : p.status;
-    const uTxt = usageTag(p);
-    const metaTxt = (`${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt}${stLabel || p.remoteControl || qTxt ? ' ' : ''}${p.branch ? '· ' + p.branch : ''}` + (uTxt ? ` · ${uTxt}` : '')).trim();
+    const metaTxt = (`${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt}${stLabel || p.remoteControl || qTxt ? ' ' : ''}${p.branch ? '· ' + p.branch : ''}`).trim();
     out += moveTo(sRow + 2, 1) + bar + bg(cardBg, fg(RGB.muted, trunc(metaTxt, innerW))) + fg(RGB.border, '│');
     out += moveTo(sRow + 3, 1) + fg(highlightColor || RGB.border, '─'.repeat(sidebarW - 1) + '┤');
 
@@ -393,7 +387,7 @@ function render() {
         const eta = formatResetEta(pool.resetTime);
         const isWeekly = pool.resetTime && (Date.parse(pool.resetTime) - Date.now()) > 24 * 3600000;
         const shortPool = pool.label.replace('Gemini 4 / Flash', 'Gemini').replace('Claude / GPT', 'Claude/GPT');
-        const scopeLabel = isWeekly ? `Wk · ${shortPool}` : `5h · ${shortPool}`;
+        const scopeLabel = `${pool.scope || (isWeekly ? 'Wk' : '5h')} · ${shortPool}`;
         const nameW = Math.max(4, sidebarW - 4 - rightTxt.length - 1);
         const nameStr = trunc(scopeLabel, nameW);
         const padMid = ' '.repeat(Math.max(1, (sidebarW - 4) - nameStr.length - rightTxt.length));
@@ -406,6 +400,26 @@ function render() {
         out += moveTo(sRow, 1) + fg(RGB.muted, trunc(` Credits: ${quota.promptCredits}P · ${quota.flowCredits ?? 0}F`, sidebarW - 1)) + fg(RGB.border, '│');
         sRow++;
       }
+      if (sRow < rows) {
+        out += moveTo(sRow, 1) + fg(RGB.border, '─'.repeat(sidebarW - 1) + '┤');
+        sRow++;
+      }
+    }
+  }
+  // Session tokens summed per agent — the usage readout lives down here with the
+  // quota block instead of tagging each card.
+  if (sRow + 1 < rows) {
+    const agentTotals = new Map();
+    for (const p of panes.values()) {
+      const u = paneUsage(p);
+      if (u && (u.in || u.out) && p.agent) {
+        agentTotals.set(p.agent, (agentTotals.get(p.agent) || 0) + u.in + u.out);
+      }
+    }
+    if (agentTotals.size) {
+      const txt = Array.from(agentTotals, ([a, t]) => `${a} ${formatCompactTokens(t)}`).join(' · ');
+      out += moveTo(sRow, 1) + fg(RGB.muted, trunc(` Session usage · ${txt} tok`, sidebarW - 1)) + fg(RGB.border, '│');
+      sRow++;
       if (sRow < rows) {
         out += moveTo(sRow, 1) + fg(RGB.border, '─'.repeat(sidebarW - 1) + '┤');
         sRow++;
@@ -718,7 +732,7 @@ function handleKeyInput(buf) {
     if (p && p.kittyKeys && !deckOwned && !deckCtx) {
       str = km[0]; // app speaks kitty protocol (e.g. claude) — pass the raw CSI-u event
     } else if (p && p.modifyOtherKeys && (bits & 1) && !deckOwned && !deckCtx) {
-      str = `\x1b[27;${mods};${code}~`; // xterm modifyOtherKeys (e.g. opencode) — e.g. Shift+Enter = CSI 27;2;13~
+      str = `\x1b[27;${mods};${code}~`; // xterm modifyOtherKeys (opencode) — Shift+Enter = CSI 27;2;13~
     } else {
       const legacy = kittyToLegacy(code, bits);
       if (legacy === null) return;

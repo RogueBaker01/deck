@@ -280,7 +280,7 @@ delete process.env.DECK_STATE_FILE;
 delete process.env.DECK_WORKSPACE;
 fs.rmSync(tmpStateDir, { recursive: true, force: true });
 
-// 9. startServer with noDefaultPane leaves panes empty until user chooses [S] or [N]
+// 9. startServer with noDefaultPane leaves panes empty until the user picks a session
 (async () => {
   for (const p of panes.values()) p.kill();
   panes.clear();

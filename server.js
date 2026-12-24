@@ -1,4 +1,5 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -11,7 +12,7 @@ let pty = null;
 try {
   pty = require('node-pty');
 } catch {
-  // shortcut: fallback to child_process pipe if node-pty native addon isn't built yet
+  // fall back to child_process pipes if the node-pty addon isn't built
 }
 
 const PORT = Number(process.env.DECK_PORT || 4777);
@@ -32,6 +33,8 @@ const CLAUDE_RE = /code\.claude\.com|claude code/i;
 const OPENCODE_DB = path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
 const OPENCODE_RE = /\bopencode\b/i;
 const QUOTA_FILE = path.join(__dirname, '.deck-quota.json');
+const DEVIN_CREDENTIALS_FILE = path.join(os.homedir(), '.local', 'share', 'devin', 'credentials.toml');
+const CLAUDE_CREDENTIALS_FILE = path.join(os.homedir(), '.claude', '.credentials.json');
 const MAX_SAVED_WORKSPACES = 25;
 
 // Mid-task interrupt signatures in PTY output (only trusted while a command is running).
@@ -40,7 +43,8 @@ const CANCEL_RE = /(?:\^C\b|KeyboardInterrupt|interrupt(?:ed)? by user|cancel(?:
 // an agent sitting at its input box is standby, not waiting.
 const DECISION_RE = /(\[y\/n\]|\(y\/n\)|yes\/no|\bconfirm|\ballow|\bapprove|waiting for|press enter|\?\s*$)/i;
 // Shell job-control lines: "[1] 12345" (launched &), "[1]+ Stopped" (Ctrl+Z), "[1]+ Done/Exit/…".
-const BG_JOB_START_RE = /\[(\d+)\]\s*\+?\s*Stopped|\[(\d+)\]\s+\d{2,}/g;
+// Line-anchored: a "[n] <digits>" mention inside markdown/log text must not count.
+const BG_JOB_START_RE = /^\[(\d+)\]\s*\+?\s*Stopped|^\[(\d+)\]\s+(\d{2,})/gm;
 const BG_JOB_DONE_RE = /\[(\d+)\]\s*[+\-]?\s*(?:Done|Exit(?:ed)?|Killed|Terminated)/g;
 
 function stateFile() { return process.env.DECK_STATE_FILE || path.join(__dirname, '.deck-state.json'); }
@@ -135,7 +139,8 @@ function detectAttention(cleanText) {
   const lines = cleanText.split('\n').map(l => l.trim()).filter(Boolean);
   if (!lines.length) return null;
   const last = lines[lines.length - 1];
-  const waits = /(\[y\/n\]|\(y\/n\)|yes\/no|confirm|allow|approve|waiting for|press enter|\?\s*$|>\s*$)/i.test(last);
+  // DECISION_RE terms plus the bare-chevron prompt the idle re-check excludes.
+  const waits = DECISION_RE.test(last) || />\s*$/.test(last);
   return { lastLine: last.slice(0, 140), needsAttention: waits };
 }
 
@@ -146,10 +151,16 @@ function isShellPromptLine(line) {
   return /[\$#%❯»›]\s*$/.test(line) || /^[\w@:.\-\/\[\]()~ ]+>\s*$/.test(line);
 }
 
+// Cached 10s — this reads up to 8 transcript files and runs inside
+// broadcastState(), which fires on every PTY output chunk.
+let agySubScan = { at: 0, results: [] };
 function scanAntigravitySubagents() {
+  const now = Date.now();
+  if (now - agySubScan.at < 10000) return agySubScan.results;
+  agySubScan.at = now;
   const brainDir = path.join(AGY_DIR, 'brain');
   const results = [];
-  if (!fs.existsSync(brainDir)) return results;
+  if (!fs.existsSync(brainDir)) { agySubScan.results = results; return results; }
   try {
     const convs = fs.readdirSync(brainDir, { withFileTypes: true })
       .filter(d => d.isDirectory())
@@ -174,6 +185,7 @@ function scanAntigravitySubagents() {
       results.push({ conversationId: c.id, mtime: c.mtime, subagents: subagents.slice(-5) });
     }
   } catch {}
+  agySubScan.results = results;
   return results;
 }
 
@@ -347,7 +359,7 @@ function paneTranscriptPath(pane) {
     const t = path.join(DEVIN_TRANSCRIPTS_DIR, `${pane.sessionId}.json`);
     if (fs.existsSync(t)) return t;
   } else if (pane.agent === 'claude') {
-    const t = path.join(CLAUDE_PROJECTS_DIR, pane.cwd.replace(/\//g, '-'), `${pane.sessionId}.jsonl`);
+    const t = path.join(CLAUDE_PROJECTS_DIR, claudeDirSlug(pane.cwd), `${pane.sessionId}.jsonl`);
     if (fs.existsSync(t)) return t;
   }
   return null;
@@ -411,7 +423,19 @@ function readClaudeUsage(tPath) {
   return u.turns ? u : null;
 }
 
+// execSync('sqlite3 …') every 4s per opencode pane when the binary is missing
+// would be pure waste — probe once and remember.
+let sqlite3Available = null;
+function hasSqlite3() {
+  if (sqlite3Available === null) {
+    try { execSync('command -v sqlite3', { stdio: 'ignore' }); sqlite3Available = true; }
+    catch { sqlite3Available = false; }
+  }
+  return sqlite3Available;
+}
+
 function readOpencodeUsage(sessionId) {
+  if (!hasSqlite3()) return null;
   try {
     const sid = String(sessionId).replace(/'/g, "''");
     const out = execSync(
@@ -462,11 +486,43 @@ function paneUsage(pane) {
 let cachedQuotaState = null;
 let lastQuotaFetchAt = 0;
 let quotaFetchInFlight = false;
+let lastEndpointScanAt = 0;
+let discoveredEndpoint = null;
+
+// agy exports ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN into the
+// environment of the processes it spawns — the pane's parent shell never sees
+// them, so scan /proc for any local process that carries the pair.
+function discoverAgyQuotaEndpoint() {
+  const now = Date.now();
+  if (now - lastEndpointScanAt < 15000) return discoveredEndpoint;
+  lastEndpointScanAt = now;
+  discoveredEndpoint = null;
+  try {
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      let env;
+      try { env = fs.readFileSync(`/proc/${d}/environ`, 'latin1'); } catch { continue; }
+      if (!env.includes('ANTIGRAVITY_LS_ADDRESS')) continue;
+      const pick = (k) => {
+        const m = env.match(new RegExp(`(?:^|\\x00)${k}=([^\\x00]*)`));
+        return m ? m[1] : '';
+      };
+      const lsAddress = pick('ANTIGRAVITY_LS_ADDRESS');
+      const csrfToken = pick('ANTIGRAVITY_CSRF_TOKEN');
+      if (lsAddress && csrfToken) {
+        discoveredEndpoint = { lsAddress, csrfToken };
+        saveQuotaEndpoint(lsAddress, csrfToken);
+        return discoveredEndpoint;
+      }
+    }
+  } catch {}
+  return null;
+}
 
 function formatResetEta(isoStr) {
   if (!isoStr) return '';
   const diffMs = Date.parse(isoStr) - Date.now();
-  if (Number.isNaN(diffMs) || diffMs <= 0) return 'ahora';
+  if (Number.isNaN(diffMs) || diffMs <= 0) return 'now';
   const totalMin = Math.floor(diffMs / 60000);
   const days = Math.floor(totalMin / 1440);
   const hrs = Math.floor((totalMin % 1440) / 60);
@@ -504,6 +560,7 @@ function summarizeQuotaPayload(payload) {
     if (!existing || q.remainingFraction < existing.remainingFraction) {
       buckets.set(groupName, {
         label: groupName,
+        source: 'Antigravity',
         family,
         remainingFraction: q.remainingFraction,
         remainingPct: Math.max(0, Math.min(100, Math.round(q.remainingFraction * 100))),
@@ -542,8 +599,138 @@ function saveQuotaEndpoint(lsAddress, csrfToken, summary) {
       csrfToken,
       summary: summary || prev.summary || cachedQuotaState || null
     };
-    fs.writeFileSync(QUOTA_FILE, JSON.stringify(next, null, 2));
+    fs.writeFileSync(QUOTA_FILE, JSON.stringify(next, null, 2), { mode: 0o600 });
   } catch {}
+}
+
+// resolves { status, json } and never throws — a dead endpoint yields status 0.
+function requestJson(method, urlStr, headers, body, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    try {
+      const transport = urlStr.startsWith('https') ? https : http;
+      // Connect servers reject chunked bodies — always send a Content-Length.
+      const hdrs = body != null ? { ...headers, 'Content-Length': Buffer.byteLength(body) } : headers;
+      const req = transport.request(urlStr, { method, timeout: timeoutMs, headers: hdrs }, (res) => {
+        let data = '';
+        res.on('data', c => { data += c; });
+        res.on('end', () => {
+          try { resolve({ status: res.statusCode || 0, json: JSON.parse(data) }); }
+          catch { resolve({ status: res.statusCode || 0, json: null }); }
+        });
+      });
+      req.on('timeout', () => { req.destroy(); resolve({ status: 0, json: null }); });
+      req.on('error', () => resolve({ status: 0, json: null }));
+      req.on('response', (res) => res.on('error', () => resolve({ status: 0, json: null })));
+      if (body != null) req.write(body);
+      req.end();
+    } catch { resolve({ status: 0, json: null }); }
+  });
+}
+
+function fetchAgyQuota(lsAddress, csrfToken) {
+  return requestJson('POST', `http://${lsAddress}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+    'x-codeium-csrf-token': csrfToken,
+    'x-antigravity-csrf-token': csrfToken
+  }, '{}').then(({ status, json }) => status === 200 && json ? summarizeQuotaPayload(json) : null);
+}
+
+function readDevinCredentials() {
+  try {
+    const raw = fs.readFileSync(DEVIN_CREDENTIALS_FILE, 'utf8');
+    const apiKey = (raw.match(/^windsurf_api_key\s*=\s*["']?([^"'\n]+)/m) || [])[1]?.trim();
+    const apiUrl = ((raw.match(/^api_server_url\s*=\s*["']?([^"'\n]+)/m) || [])[1] || '').trim() || 'https://server.codeium.com';
+    return apiKey ? { apiKey, apiUrl } : null;
+  } catch { return null; }
+}
+
+// devin shares the Codeium user-status proto over SeatManagementService; CLI
+// accounts get daily/weekly quota percents rather than per-model configs.
+function summarizeDevinQuota(payload) {
+  const us = payload && payload.userStatus;
+  if (!us) return null;
+  const ps = us.planStatus || {};
+  const pi = ps.planInfo || {};
+  const pools = [];
+  const addPool = (scope, pct, resetUnix) => {
+    if (typeof pct !== 'number' || pct < 0) return;
+    pools.push({
+      label: 'Devin', source: 'devin', scope, family: 'other',
+      remainingFraction: pct / 100,
+      remainingPct: Math.max(0, Math.min(100, Math.round(pct))),
+      resetTime: resetUnix ? new Date(resetUnix * 1000).toISOString() : null
+    });
+  };
+  addPool('day', ps.dailyQuotaRemainingPercent, ps.dailyQuotaResetAtUnix);
+  if (!pi.hideWeeklyQuota) addPool('Wk', ps.weeklyQuotaRemainingPercent, ps.weeklyQuotaResetAtUnix);
+  const credits = (v) => (typeof v === 'number' && v >= 0 ? v : null);
+  return {
+    planName: pi.planName || '',
+    promptCredits: credits(ps.availablePromptCredits),
+    flowCredits: credits(ps.availableFlowCredits),
+    pools
+  };
+}
+
+function fetchDevinQuota() {
+  const creds = readDevinCredentials();
+  if (!creds) return Promise.resolve(null);
+  const body = JSON.stringify({ metadata: {
+    ideName: 'devin', ideVersion: '3000.18.2', extensionVersion: '3000.18.2',
+    requestId: '1', apiKey: creds.apiKey
+  }});
+  const attempt = () => requestJson('POST', `${creds.apiUrl}/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+    'Authorization': `Bearer ${creds.apiKey}`,
+    // The gateway 500s on plain node clients — a UA string keeps it happy.
+    'User-Agent': 'connect-es/1.7.0'
+  }, body);
+  // The endpoint is load-balanced and flaky — identical requests 200 or 500 at
+  // random, so retry once on failure.
+  return attempt().then(r => r.status === 200 ? r : new Promise(res => setTimeout(res, 400)).then(attempt))
+    .then(({ status, json }) => {
+      if (process.env.DECK_DEBUG_QUOTA) console.error(`[quota] devin status=${status} keys=${json ? Object.keys(json).join(',') : 'none'}`);
+      return status === 200 && json ? summarizeDevinQuota(json) : null;
+    });
+}
+
+function readClaudeOauthToken() {
+  try {
+    const d = JSON.parse(fs.readFileSync(CLAUDE_CREDENTIALS_FILE, 'utf8'));
+    return (d.claudeAiOauth && d.claudeAiOauth.accessToken) || null;
+  } catch { return null; }
+}
+
+// Claude Code OAuth users get 5h/weekly utilization from the oauth endpoint;
+// API-key accounts have no rate-limit buckets and are skipped (null token).
+function summarizeClaudeQuota(payload) {
+  const pools = [];
+  const addPool = (scope, bucket) => {
+    const u = bucket && typeof bucket.utilization === 'number' ? bucket.utilization : null;
+    if (u == null) return;
+    const remaining = Math.max(0, 1 - u);
+    pools.push({
+      label: 'Claude', source: 'claude', scope, family: 'claude',
+      remainingFraction: remaining,
+      remainingPct: Math.round(remaining * 100),
+      resetTime: bucket.resets_at || null
+    });
+  };
+  addPool('5h', payload.five_hour);
+  addPool('Wk', payload.seven_day);
+  return pools.length ? { pools } : null;
+}
+
+function fetchClaudeQuota() {
+  const token = readClaudeOauthToken();
+  if (!token) return Promise.resolve(null);
+  return requestJson('GET', 'https://api.anthropic.com/api/oauth/usage', {
+    'Authorization': `Bearer ${token}`,
+    'anthropic-beta': 'oauth-2025-04-20',
+    'Content-Type': 'application/json'
+  }, null).then(({ status, json }) => status === 200 && json ? summarizeClaudeQuota(json) : null);
 }
 
 function refreshModelQuota(opts = {}) {
@@ -554,43 +741,39 @@ function refreshModelQuota(opts = {}) {
   }
 
   const saved = loadSavedQuotaCache();
-  const lsAddress = opts.lsAddress || process.env.ANTIGRAVITY_LS_ADDRESS || saved?.lsAddress;
-  const csrfToken = opts.csrfToken || process.env.ANTIGRAVITY_CSRF_TOKEN || saved?.csrfToken;
-  if (!lsAddress || !csrfToken) return Promise.resolve(cachedQuotaState);
+  const discovered = discoverAgyQuotaEndpoint();
+  const lsAddress = opts.lsAddress || process.env.ANTIGRAVITY_LS_ADDRESS || discovered?.lsAddress || saved?.lsAddress;
+  const csrfToken = opts.csrfToken || process.env.ANTIGRAVITY_CSRF_TOKEN || discovered?.csrfToken || saved?.csrfToken;
+
+  const jobs = [];
+  if (lsAddress && csrfToken) jobs.push(fetchAgyQuota(lsAddress, csrfToken));
+  jobs.push(fetchDevinQuota());
+  jobs.push(fetchClaudeQuota());
+  if (!jobs.length) return Promise.resolve(cachedQuotaState);
 
   quotaFetchInFlight = true;
   lastQuotaFetchAt = now;
 
-  return new Promise((resolve) => {
-    const req = http.request(`http://${lsAddress}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
-      method: 'POST',
-      timeout: 2500,
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrfToken
-      }
-    }, (res) => {
-      let body = '';
-      res.on('data', c => { body += c; });
-      res.on('end', () => {
-        quotaFetchInFlight = false;
-        try {
-          const parsed = JSON.parse(body);
-          const summary = summarizeQuotaPayload(parsed);
-          if (summary && summary.pools.length) {
-            cachedQuotaState = summary;
-            saveQuotaEndpoint(lsAddress, csrfToken, summary);
-            broadcastState();
-          }
-        } catch {}
-        resolve(cachedQuotaState);
-      });
-    });
-    req.on('timeout', () => { req.destroy(); quotaFetchInFlight = false; resolve(cachedQuotaState); });
-    req.on('error', () => { quotaFetchInFlight = false; resolve(cachedQuotaState); });
-    req.write('{}');
-    req.end();
+  return Promise.all(jobs).then((summaries) => {
+    quotaFetchInFlight = false;
+    const pools = [];
+    let planName = '', promptCredits = null, flowCredits = null;
+    for (const s of summaries) {
+      if (!s) continue;
+      pools.push(...s.pools);
+      if (!planName && s.planName) planName = s.planName;
+      if (promptCredits == null && s.promptCredits != null) promptCredits = s.promptCredits;
+      if (flowCredits == null && s.flowCredits != null) flowCredits = s.flowCredits;
+    }
+    if (pools.length) {
+      cachedQuotaState = { planName, promptCredits, flowCredits, updatedAt: Date.now(), pools };
+      if (lsAddress && csrfToken) saveQuotaEndpoint(lsAddress, csrfToken, cachedQuotaState);
+      broadcastState();
+    }
+    return cachedQuotaState;
+  }).catch(() => {
+    quotaFetchInFlight = false;
+    return cachedQuotaState;
   });
 }
 
@@ -599,13 +782,8 @@ function getModelQuota() {
   return cachedQuotaState;
 }
 
-function escapeXml(s) {
-  return String(s || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+function debugLog(...args) {
+  if (process.env.DECK_DEBUG || process.env.DECK_DEBUG_QUOTA) console.error('[deck]', ...args);
 }
 
 const IS_WIN = process.platform === 'win32';
@@ -625,7 +803,7 @@ function notifyDesktop(summary, message, kind = 'done') {
   try {
     if (IS_WIN) {
       const logoArg = fs.existsSync(AGY_LOGO_PATH) ? AGY_LOGO_PATH : '';
-      spawn('powershell.exe', [
+      const cp = spawn('powershell.exe', [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
         '-File', NOTIFY_SCRIPT,
         '-Title', 'Antigravity',
@@ -637,7 +815,9 @@ function notifyDesktop(summary, message, kind = 'done') {
         detached: true,
         stdio: 'ignore',
         windowsHide: true
-      }).unref();
+      });
+      cp.on('error', () => {});
+      cp.unref();
       return;
     }
     const cp = spawn(AI_NOTIFY, ['deck', 'notification'], {
@@ -713,14 +893,22 @@ function detectAgySessionId(pane) {
       .map(d => {
         const dirPath = path.join(brainDir, d.name);
         const tPath = path.join(dirPath, '.system_generated', 'logs', 'transcript.jsonl');
-        let mtime = 0;
+        let mtime = 0, dirMtime = 0;
         try { mtime = fs.statSync(tPath).mtimeMs; } catch {}
-        if (!mtime) { try { mtime = fs.statSync(dirPath).mtimeMs; } catch {} }
-        return { id: d.name, mtime, tPath };
+        try { dirMtime = fs.statSync(dirPath).mtimeMs; } catch {}
+        if (!mtime) mtime = dirMtime;
+        return { id: d.name, mtime, dirMtime, tPath };
       })
       .sort((a, b) => b.mtime - a.mtime);
-    const own = candidates.find(c => c.mtime >= pane.createdAt - 2000 && fileHeadMentionsCwd(c.tPath, pane.cwd))
-      || candidates.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd));
+    const inWindow = candidates.filter(c => c.mtime >= pane.createdAt - 2000);
+    const own = inWindow.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd))
+      || candidates.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd))
+      // A conversation dir born with this pane can only be its own — bind it so
+      // the usage tag works before the transcript mentions cwd. Older dirs are
+      // foreign sessions; never guess between them.
+      || (inWindow.filter(c => c.dirMtime >= pane.createdAt - 2000).length === 1
+          ? inWindow.find(c => c.dirMtime >= pane.createdAt - 2000)
+          : null);
     if (own) return own.id;
   } catch {}
   return null;
@@ -810,25 +998,34 @@ function detectDevinSessionId(pane) {
       .filter(f => f.endsWith('.json'))
       .map(f => {
         const tPath = path.join(DEVIN_TRANSCRIPTS_DIR, f);
-        let mtime = 0;
-        try { mtime = fs.statSync(tPath).mtimeMs; } catch {}
-        return { id: f.slice(0, -5), mtime, tPath };
+        let mtime = 0, birth = 0;
+        try { const st = fs.statSync(tPath); mtime = st.mtimeMs; birth = st.birthtimeMs; } catch {}
+        return { id: f.slice(0, -5), mtime, birth, tPath };
       })
       .filter(c => !used.has(c.id))
       .sort((a, b) => b.mtime - a.mtime);
     // Prefer transcripts that name this pane's cwd (devin embeds
     // "Current workspace directories: <path> (cwd)" in the system step). The mtime
     // window ranks, it does not exclude — a transcript naming this cwd is never a
-    // foreign workspace's session.
-    const own = candidates.find(c => c.mtime >= pane.createdAt - 2000 && fileHeadMentionsCwd(c.tPath, pane.cwd))
-      || candidates.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd));
+    // foreign workspace's session. A sole transcript born after the pane spawned
+    // is unambiguous too (birthtime keeps old-but-active sessions out).
+    const inWindow = candidates.filter(c => c.mtime >= pane.createdAt - 2000);
+    const own = inWindow.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd))
+      || candidates.find(c => fileHeadMentionsCwd(c.tPath, pane.cwd))
+      || (inWindow.filter(c => c.birth >= pane.createdAt - 2000).length === 1
+          ? inWindow.find(c => c.birth >= pane.createdAt - 2000)
+          : null);
     if (own) return own.id;
   } catch {}
   return null;
 }
 
+// claude stores project transcripts under a slug of the cwd — every
+// non-alphanumeric char becomes a dash ("/a/b.c" → "-a-b-c").
+function claudeDirSlug(cwd) { return String(cwd || '').replace(/[^a-zA-Z0-9]/g, '-'); }
+
 function detectClaudeSessionId(pane) {
-  const projDir = path.join(CLAUDE_PROJECTS_DIR, pane.cwd.replace(/\//g, '-'));
+  const projDir = path.join(CLAUDE_PROJECTS_DIR, claudeDirSlug(pane.cwd));
   if (!fs.existsSync(projDir)) return null;
   const used = usedSessionIds('claude');
   try {
@@ -852,7 +1049,7 @@ function detectDevinCloudSessionId(pane) {
 }
 
 function detectOpencodeSessionId(pane) {
-  if (!fs.existsSync(OPENCODE_DB)) return null;
+  if (!hasSqlite3() || !fs.existsSync(OPENCODE_DB)) return null;
   const used = usedSessionIds('opencode');
   try {
     const dir = pane.cwd.replace(/'/g, "''");
@@ -910,6 +1107,24 @@ function detectAgentFromBuffer(buffer) {
   for (const [name, def] of Object.entries(AGENTS)) {
     try { if (def.detect(buffer, buffer)) return name; } catch {}
   }
+  return null;
+}
+
+// Launch signatures strong enough to switch the badge of a pane that already
+// has an agent — the user typed another CLI's name inside it. devin's OSC title
+// comes from the app itself, so it is always trusted; text signatures (URLs,
+// banners) only count within ~10s of an Enter keystroke — otherwise output
+// quoting "Antigravity CLI" or a devin.ai URL would swap the badge mid-task.
+// One flip per command start: a launch banner then re-printed names can't flap.
+function detectAgentFlip(raw, clean, pane) {
+  const osc = pane.agent !== 'devin-cloud' && DEVIN_OSC_RE.test(raw);
+  const recentCmd = pane.commandStartedAt && Date.now() - pane.commandStartedAt < 10000
+    && !(pane.lastFlipAt && pane.lastFlipAt >= pane.commandStartedAt);
+  if (recentCmd && DEVIN_CLOUD_URL_RE.test(raw)) return 'devin-cloud';
+  if (osc) return 'devin';
+  if (!recentCmd) return null;
+  if (/^\s*Antigravity CLI\b/im.test(clean)) return 'agy';
+  if (/code\.claude\.com/i.test(clean)) return 'claude';
   return null;
 }
 
@@ -978,7 +1193,9 @@ function saveSessionState() {
       }
       writeSessionsStore(store);
     }
-  } catch {}
+  } catch (err) {
+    debugLog('saveSessionState failed:', err && err.message);
+  }
 }
 
 function listSavedSessions() {
@@ -1040,7 +1257,6 @@ function broadcastState() {
     groups: GROUPS,
     panes: Array.from(panes.values()).map(serializePane),
     agySessions: scanAntigravitySubagents(),
-    modelUsage: scanModelUsage(),
     modelQuota: getModelQuota()
   });
 }
@@ -1141,6 +1357,8 @@ function createPane(opts = {}) {
     buffer: '',
     queue: [],
     bgJobs: new Set(),   // job numbers the shell reported running/stopped in background
+    commandStartedAt: 0, // last Enter keystroke — gates text agent-flip signatures
+    lastFlipAt: 0,       // last agent flip; one flip allowed per command start
     kittyKeys: false,      // inner app pushed kitty keyboard protocol (\x1b[>Nu) — forward CSI-u input raw
     modifyOtherKeys: 0,    // inner app pushed xterm modifyOtherKeys (\x1b[>4;Nm) — encode as CSI 27;mod;key~
     createdAt: Date.now(),
@@ -1148,6 +1366,7 @@ function createPane(opts = {}) {
     idleTimer: null,
     markCommandStart: () => {
       pane.hasCommand = true;
+      pane.commandStartedAt = Date.now();
       pane.turnOutputBytes = 0;
       pane.done = false;
       pane.attention = false;
@@ -1179,7 +1398,7 @@ function createPane(opts = {}) {
   let startupSent = false;
   let startupFallback = null;
   const sendStartupCmd = () => {
-    if (startupSent || !startupCmd) return;
+    if (startupSent || !startupCmd || !panes.has(pane.id) || !pane.proc) return;
     startupSent = true;
     if (startupFallback) clearTimeout(startupFallback);
     pane.write(`${startupCmd}\r`);
@@ -1205,6 +1424,16 @@ function createPane(opts = {}) {
       if (detected) pane.agent = detected;
     } else if (pane.agent === 'devin' && DEVIN_CLOUD_URL_RE.test(raw)) {
       pane.agent = 'devin-cloud';
+    } else {
+      const flip = detectAgentFlip(raw, clean, pane);
+      if (flip && flip !== pane.agent) {
+        pane.agent = flip;
+        pane.lastFlipAt = Date.now();
+        pane.sessionId = null;   // the bound session belonged to the previous agent
+        pane.subagents = [];
+        pane.bgJobs.clear();
+        paneUsageCache.delete(pane.id);
+      }
     }
     // Keyboard-protocol modes the pane's app opted into (e.g. claude pushes >5u, opencode pushes >4;1m).
     // Apps often emit <u (pop) then >Nu (push) in the same chunk — last writer wins.
@@ -1241,7 +1470,17 @@ function createPane(opts = {}) {
       pane.status = 'Cancelled';
       pane.attention = false;
     }
-    for (const m of clean.matchAll(BG_JOB_START_RE)) pane.bgJobs.add(m[1] || m[2]);
+    let ppids = null;
+    for (const m of clean.matchAll(BG_JOB_START_RE)) {
+      // "[n] pid" only counts when the pid is a real child of this pane's shell —
+      // otherwise any echoed "[1] 99999" would pin the pane in Background forever.
+      if (m[3]) {
+        if (!pane.proc) continue;
+        ppids = ppids || procPpidMap();
+        if (!isDescendantPid(Number(m[3]), pane.proc.pid, ppids)) continue;
+      }
+      pane.bgJobs.add(m[1] || m[2]);
+    }
     for (const m of clean.matchAll(BG_JOB_DONE_RE)) pane.bgJobs.delete(m[1]);
 
     clearTimeout(pane.idleTimer);
@@ -1320,6 +1559,7 @@ function createPane(opts = {}) {
     startupFallback = setTimeout(sendStartupCmd, 2000);
   } else if (opts.prompt) {
     setTimeout(() => {
+      if (!panes.has(pane.id) || !pane.proc) return; // pane may be gone by then
       pane.markCommandStart();
       pane.write(`${opts.prompt}\r`);
     }, 1200);
@@ -1374,8 +1614,18 @@ function sendGroupMessage({ fromId, toTarget, text, force = false, reply = false
 function readJson(req) {
   return new Promise((resolve) => {
     let body = '';
-    req.on('data', (c) => { body += c; });
+    let done = false;
+    req.on('data', (c) => {
+      body += c;
+      if (!done && body.length > 1e6) { // bound memory on oversized posts
+        done = true;
+        resolve({});
+        req.destroy();
+      }
+    });
     req.on('end', () => {
+      if (done) return;
+      done = true;
       try { resolve(JSON.parse(body || '{}')); } catch { resolve({}); }
     });
   });
@@ -1388,6 +1638,18 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
+  // Mutating endpoints spawn shells — reject browser cross-origin calls so a
+  // random webpage can't CSRF-drive the daemon (non-browser clients send no
+  // Origin/Sec-Fetch-Site and pass through).
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const secSite = req.headers['sec-fetch-site'];
+    const origin = req.headers.origin || '';
+    if (secSite === 'cross-site' || (origin && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin))) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('forbidden');
+    }
+  }
+
   if (url.pathname === '/api/state' && req.method === 'GET') {
     const groupFilter = url.searchParams.get('group');
     let list = Array.from(panes.values()).map(serializePane);
@@ -1395,7 +1657,7 @@ const server = http.createServer(async (req, res) => {
       list = groupFilter === 'isolated' ? [] : list.filter(p => p.group === groupFilter);
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ ok: true, groups: GROUPS, panes: list, agySessions: scanAntigravitySubagents(), modelUsage: scanModelUsage(), modelQuota: getModelQuota() }));
+    return res.end(JSON.stringify({ ok: true, groups: GROUPS, panes: list, agySessions: scanAntigravitySubagents(), modelQuota: getModelQuota() }));
   }
 
   if (url.pathname === '/api/quota-endpoint' && req.method === 'POST') {
@@ -1553,4 +1815,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, paneUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint, devinSessionLockPid, isDescendantPid, detectDevinSessionId };
+module.exports = { startServer, createPane, sendGroupMessage, findPane, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, listSavedSessions, readSessionsStore, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, scanModelUsage, paneUsage, formatModelName, formatCompactTokens, refreshModelQuota, getModelQuota, summarizeQuotaPayload, formatResetEta, saveQuotaEndpoint, fetchAgyQuota, fetchDevinQuota, fetchClaudeQuota, summarizeDevinQuota, summarizeClaudeQuota, devinSessionLockPid, isDescendantPid, detectDevinSessionId };
