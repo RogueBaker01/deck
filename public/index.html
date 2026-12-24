@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -119,6 +119,9 @@
       border-color: var(--ring-blue);
       box-shadow: 0 0 0 1px var(--ring-blue), 0 0 12px var(--ring-glow);
     }
+    .card.standby { border-color: #e5e7eb; background: #171a20; }
+    .card.cancelled, .card.background { border-color: #ef4444; background: #221114; }
+    .card.done { border-color: #10b981; background: #101d17; }
     .card-row-1 {
       display: flex;
       align-items: center;
@@ -210,7 +213,32 @@
     }
     .status-Running { background: #10b981; }
     .status-Waiting { background: var(--ring-blue); box-shadow: 0 0 6px var(--ring-blue); }
-    .status-Stopped { background: #ef4444; }
+    .status-Done { background: #10b981; box-shadow: 0 0 6px #10b981; }
+    .status-Ready { background: #e5e7eb; }
+    .status-Stopped { background: #e5e7eb; }
+    .status-Cancelled { background: #ef4444; }
+    .status-Background { background: #ef4444; }
+
+    .quota-section {
+      border-top: 1px solid #31374a;
+      padding: 6px 8px 8px;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .quota-title { color: var(--fg); font-weight: 700; margin-bottom: 4px; }
+    .quota-row { display: flex; align-items: center; gap: 5px; margin-top: 4px; }
+    .quota-row .quota-name { flex: 1; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .quota-pct { font-weight: 700; }
+    .quota-pct.ok, .quota-dot.ok { color: #10b981; }
+    .quota-pct.warn, .quota-dot.warn { color: #f59e0b; }
+    .quota-pct.low, .quota-dot.low { color: #ef4444; }
+    .quota-bar { height: 3px; background: #31374a; border-radius: 2px; margin: 2px 0 6px 11px; }
+    .quota-bar-fill { display: block; height: 100%; border-radius: 2px; }
+    .quota-bar-fill.ok { background: #10b981; }
+    .quota-bar-fill.warn { background: #f59e0b; }
+    .quota-bar-fill.low { background: #ef4444; }
+    .quota-credits { margin-top: 4px; }
+    .session-usage { border-top: 1px solid #31374a; }
 
     /* Split grid area */
     .grid-area {
@@ -239,12 +267,26 @@
       transition: border-color 0.15s, box-shadow 0.15s;
     }
     .pane-box.focused {
-      border-color: #525b70;
+      border-color: #cbd5e1;
+      outline: 2px solid rgba(203, 213, 225, 0.55);
+      outline-offset: 2px;
     }
-    /* The signature cmux BLUE RING when waiting/attention */
+    /* cmux-style blue ring when waiting/attention */
     .pane-box.attention {
       border-color: var(--ring-blue);
       box-shadow: 0 0 0 1.5px var(--ring-blue), inset 0 0 12px rgba(59, 130, 246, 0.16), 0 0 18px var(--ring-glow);
+    }
+    .pane-box.standby {
+      border-color: #e5e7eb;
+      box-shadow: 0 0 0 1px rgba(229, 231, 235, 0.35);
+    }
+    .pane-box.cancelled, .pane-box.background {
+      border-color: #ef4444;
+      box-shadow: 0 0 0 1.5px rgba(239, 68, 68, 0.45), inset 0 0 12px rgba(239, 68, 68, 0.10);
+    }
+    .pane-box.done {
+      border-color: #10b981;
+      box-shadow: 0 0 0 1.5px rgba(16, 185, 129, 0.45), 0 0 14px rgba(16, 185, 129, 0.25);
     }
     .pane-header {
       height: 29px;
@@ -466,6 +508,30 @@
       }, 60);
     }
 
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+      ));
+    }
+
+    function fmtCompact(n) {
+      const num = Number(n || 0);
+      if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+      if (num >= 1_000) return (num / 1_000).toFixed(num >= 100_000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+      return String(num);
+    }
+
+    // Session tokens read per pane — shown aggregated in the sidebar's Session
+    // usage row, not tagged on each card.
+    function agentUsageTotals() {
+      const totals = new Map();
+      for (const p of state.panes || []) {
+        const u = p.usage;
+        if (u && (u.in || u.out) && p.agent) totals.set(p.agent, (totals.get(p.agent) || 0) + u.in + u.out);
+      }
+      return totals;
+    }
+
     function renderUI() {
       // Top alert counter
       const waitingCount = state.panes.filter(p => p.attention).length;
@@ -481,13 +547,16 @@
       for (const p of state.panes) {
         const gMeta = p.groupMeta || { label: 'Isolated', color: '#52525b' };
         const card = document.createElement('div');
-        card.className = `card${p.id === focusedPaneId ? ' active' : ''}${p.attention ? ' attention' : ''}`;
+        const cSt = p.done ? ' done'
+          : (p.status === 'Cancelled' || p.status === 'Background') ? (p.status === 'Cancelled' ? ' cancelled' : ' background')
+          : (p.status === 'Ready' || p.status === 'Stopped') ? ' standby' : '';
+        card.className = `card${p.id === focusedPaneId ? ' active' : ''}${p.attention && !cSt ? ' attention' : ''}${cSt}`;
         card.style.borderLeftColor = gMeta.color;
         card.onclick = () => focusPane(p.id);
 
         const subs = p.subagents && p.subagents.length ? p.subagents : [];
         const subsHtml = subs.length
-          ? `<div class="subagents-list">${subs.map(s => `<span class="sub-chip">↳ ${s}</span>`).join('')}</div>`
+          ? `<div class="subagents-list">${subs.map(s => `<span class="sub-chip">↳ ${esc(s)}</span>`).join('')}</div>`
           : '';
 
         const shortCwd = p.cwd.replace(/^C:\\Users\\[^\\]+/i, '~').replace(/^\/home\/[^/]+/, '~').replace(/\\/g, '/');
@@ -497,20 +566,52 @@
           <div class="card-row-1">
             <div class="card-title-wrap">
               <span class="pane-num">${p.num}</span>
-              <span class="card-role" title="Double-click to rename">${p.role}</span>
+              <span class="card-role" title="Double-click to rename">${esc(p.role)}</span>
             </div>
-            <button class="group-pill" style="background:${gMeta.color}" title="Click to switch Isolated / Group A..D">${gMeta.label}</button>
+            <button class="group-pill" style="background:${esc(gMeta.color)}" title="Click to switch Isolated / Group A..D">${esc(gMeta.label)}</button>
           </div>
-          <div class="card-preview">${p.lastLine || 'Ready'}</div>
+          <div class="card-preview">${esc(p.lastLine || 'Ready')}</div>
           ${subsHtml}
           <div class="card-meta">
-            <span><span class="status-dot status-${p.status}"></span>${p.status}${p.remoteControl ? ' · RC' : ''}</span>
-            <span title="${p.cwd}">${gitAndPath.slice(0, 26)}</span>
+            <span><span class="status-dot status-${esc(p.status)}"></span>${esc(p.status)}${p.remoteControl ? ' · RC' : ''}</span>
+            <span title="${esc(p.cwd)}">${esc(gitAndPath.slice(0, 26))}</span>
           </div>
         `;
         card.querySelector('.card-role').ondblclick = (ev) => renameRole(p.id, p.role, ev);
         card.querySelector('.group-pill').onclick = (ev) => cycleGroup(p.id, p.group, ev);
         sidebar.appendChild(card);
+      }
+
+      // Remaining Quota — per-provider pools (agy LS, devin, claude).
+      const quota = state.modelQuota;
+      if (quota && quota.pools && quota.pools.length) {
+        const qSection = document.createElement('div');
+        qSection.className = 'quota-section';
+        const planTag = quota.planName ? ` · ${esc(quota.planName)}` : '';
+        let rows = `<div class="quota-title">Remaining Quota${planTag}</div>`;
+        for (const pool of quota.pools) {
+          const pct = Number(pool.remainingPct) || 0;
+          const cls = pct > 50 ? 'ok' : pct > 20 ? 'warn' : 'low';
+          const shortPool = String(pool.label || '').replace('Gemini 4 / Flash', 'Gemini').replace('Claude / GPT', 'Claude/GPT');
+          const isWeekly = pool.resetTime && (Date.parse(pool.resetTime) - Date.now()) > 24 * 3600000;
+          const scope = pool.scope || (isWeekly ? 'Wk' : '5h');
+          rows += `<div class="quota-row"><span class="quota-dot ${cls}">•</span><span class="quota-name">${esc(scope)} · ${esc(shortPool)}</span><span class="quota-pct ${cls}">${pct}%</span></div>
+            <div class="quota-bar"><span class="quota-bar-fill ${cls}" style="width:${Math.max(0, Math.min(100, pct))}%"></span></div>`;
+        }
+        if (quota.promptCredits != null) {
+          rows += `<div class="quota-credits">Credits: ${Number(quota.promptCredits) || 0}P · ${Number(quota.flowCredits) || 0}F</div>`;
+        }
+        qSection.innerHTML = rows;
+        sidebar.appendChild(qSection);
+      }
+
+      // Session tokens per agent — aggregated here instead of tagging each card.
+      const agentTotals = agentUsageTotals();
+      if (agentTotals.size) {
+        const uRow = document.createElement('div');
+        uRow.className = 'quota-section session-usage';
+        uRow.textContent = 'Session usage · ' + Array.from(agentTotals, ([a, t]) => `${a} ${fmtCompact(t)}`).join(' · ') + ' tok';
+        sidebar.appendChild(uRow);
       }
 
       // Sync terminal panes in grid
@@ -538,8 +639,8 @@
             <div class="pane-header">
               <div class="pane-header-left">
                 <span class="pane-num">${p.num}</span>
-                <span class="pane-title" title="Click to rename role">${p.role}</span>
-                <button class="group-pill hdr-group" style="background:${gMeta.color}">${gMeta.label}</button>
+                <span class="pane-title" title="Click to rename role">${esc(p.role)}</span>
+                <button class="group-pill hdr-group" style="background:${esc(gMeta.color)}">${esc(gMeta.label)}</button>
                 <span class="pane-cwd"></span>
               </div>
               <div class="pane-header-right">
@@ -594,7 +695,10 @@
 
         // Update dynamic header & classes
         const { box } = entry;
-        box.className = `pane-box${p.id === focusedPaneId ? ' focused' : ''}${p.attention ? ' attention' : ''}`;
+        const stCls = p.done ? ' done'
+          : (p.status === 'Cancelled' || p.status === 'Background') ? (p.status === 'Cancelled' ? ' cancelled' : ' background')
+          : (p.status === 'Ready' || p.status === 'Stopped') ? ' standby' : '';
+        box.className = `pane-box${p.id === focusedPaneId ? ' focused' : ''}${p.attention && !stCls ? ' attention' : ''}${stCls}`;
         box.querySelector('.pane-title').textContent = p.role;
         box.querySelector('.pane-title').onclick = (ev) => renameRole(p.id, p.role, ev);
 
@@ -617,7 +721,7 @@
         if (peers.length > 0) {
           gBar.className = 'group-bar visible';
           const prevVal = sel.value;
-          sel.innerHTML = peers.map(peer => `<option value="${peer.role}">${peer.role}</option>`).join('');
+          sel.innerHTML = peers.map(peer => `<option value="${esc(peer.role)}">${esc(peer.role)}</option>`).join('');
           if (peers.some(peer => peer.role === prevVal)) sel.value = prevVal;
         } else {
           gBar.className = 'group-bar';

@@ -31,10 +31,11 @@ Agent type gets auto-detected from PTY output, so if you run `claude` by hand in
 
 ## What it does
 
-- **Grid + sidebar.** Up to 4 visible panes, cards on the left with role, group, status (`Running`/`Waiting`/`Done`), last output line, agent badge, git branch.
-- **It pings you.** Green pulsing border + desktop notification (`ai-notify`) when an agent finishes; blue border when it's waiting for confirmation. Mouse wheel scrolls each pane's history.
+- **Grid + sidebar.** Panes render 4 at a time in the grid — beyond that they're paged (`Ctrl+B [`/`]` flips pages, and the page follows whatever pane you focus). The sidebar always lists every pane, with role, group, status (`Running`/`Waiting`/`Done`/`Standby`/`Cancelled`/`Background`), last output line, agent badge, git branch.
+- **It pings you.** Green pulsing border + desktop notification (`ai-notify`) when an agent finishes; blue pulsing border when it's waiting on a decision from you (y/n, confirm, approve). White border = standby (idle at its prompt, or process exited). Red border = cancelled mid-task (`^C`/`^Z` interrupt) or a background job is still running. Mouse wheel scrolls each pane's history.
 - **Isolated by default.** Panes can't talk to each other until you put them in a color group (A–D). Then `deck send <role> "msg"` types a message straight into the other pane's PTY — or queues it while it's busy — so agents in a group can coordinate on their own.
-- **Sessions survive restarts.** State goes to `.deck-state.json`; on reopen you get `[S]` to restore or `[N]` for a fresh start. It even finds each agent's session id (claude's `.jsonl` files, devin's transcripts, opencode's sqlite db, agy's brain dir) and resumes with the right flag.
+- **Sessions survive restarts — per workspace.** State goes to `.deck-state.json`, which keeps a registry of sessions keyed by the folder where you ran `deck open`. On reopen you get a searchable picker panel (top-right): type to filter, `↑↓` to select, `⏎` resumes that workspace's panes, `Ctrl+D`/`Del` deletes the selected saved session (asks `y`/`n` first), or pick `+ New session` / `esc` to start fresh. Sessions whose workspace already has a deck running are tagged `· open` so you don't open two on the same folder, and sessions with a devin still running elsewhere are tagged `· busy`. Sessions are keyed by where the panes actually run, so working in a different folder never clobbers another folder's session. It finds each agent's session id and resumes with the right flag — for devin it binds the exact session by matching the `session_locks` pid against the pane's process tree; claude's `.jsonl` files, opencode's sqlite db and agy's brain dir get heuristics.
+- **Remaining quota in the sidebar.** Pools with % left + reset ETA, auto-discovered per provider: Antigravity via its language server (found by scanning `/proc` for `ANTIGRAVITY_LS_ADDRESS`/`ANTIGRAVITY_CSRF_TOKEN`), devin via `credentials.toml` → SeatManagementService `GetUserStatus`, and claude via `~/.claude/.credentials.json` OAuth. Per-agent session tokens show up as a `Session usage` line underneath. opencode is BYOK — no quota to report.
 
 ## Setup
 
@@ -65,7 +66,7 @@ Everything hangs off a tmux-style prefix: hit `Ctrl+B`, let go, then the key.
 t  terminal        d  devin         v  devin --cloud
 a  agy             r  agy-RC        c  claude    o  opencode
 g  cycle group     n  rename        x  close pane
-1-9  jump to pane  q  save & quit   ?  help overlay
+1-9  jump to pane  [ ] flip page    q  save & quit   ?  help overlay
 ```
 
 `Ctrl+B` twice sends a literal `^B` to the pane. `Tab`/`Shift+Tab`/`Alt+Tab` switch panes, `Ctrl+Q` saves and quits — no prefix needed for those.
@@ -76,7 +77,7 @@ Panes get `DECK_PORT`, `DECK_PANE_ID`, `DECK_ROLE` and `DECK_GROUP` in their env
 
 | Command | What it does |
 |---|---|
-| `deck open [--tab]` | Open the TUI |
+| `deck open [--tab] [--new]` / `deck [--new]` | Open the TUI; focuses the running one, `--new` starts a second instance on a free port |
 | `deck list` | All panes: agent, group, status, cwd |
 | `deck peers` | Just the panes in your group |
 | `deck spawn [role] [opts]` | New pane — `--role`, `--group A..D`, `--cwd`, agent flags, `--prompt "..."` |
@@ -96,11 +97,13 @@ deck send ui "Endpoint /users is ready"
 
 | Var | Default | What |
 |---|---|---|
-| `DECK_PORT` | `4777` | Local HTTP/WS port |
+| `DECK_PORT` | `4777` | Local HTTP/WS port (`deck open --new` picks a free one automatically) |
 | `DECK_NO_NOTIFY` | `0` | `1` = no desktop notifications or bell |
 | `DECK_NOTIFY_BIN` | `ai-notify` | Custom notifier (gets `deck notification` + JSON on stdin) |
 | `DECK_SHELL` | `$SHELL` | Shell inside panes |
 | `DECK_NO_STATE` | `0` | `1` = don't read/write `.deck-state.json` |
+| `DECK_WORKSPACE` | `$PWD` | Override the workspace key sessions are saved/restored under (e.g. a repo root) |
+| `DECK_STATE_FILE` | `.deck-state.json` | Custom path for the session registry |
 | `DECK_NO_DEFAULT_PANE` | `0` | `1` = don't spawn the initial pane |
 
 ## Layout

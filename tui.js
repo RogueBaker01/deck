@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 const { Terminal } = require('@xterm/headless');
-const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, loadPreviousSession, restorePreviousSession, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta } = require('./server');
+const path = require('path');
+const { startServer, createPane, sendGroupMessage, swapPanes, panes, GROUPS, events, commLog, saveSessionState, listSavedSessions, restorePreviousSession, deleteSavedSession, listRunningInstances, registerInstance, unregisterInstance, notifyDesktop, refreshModelQuota, getModelQuota, formatResetEta, devinSessionLockPid, formatCompactTokens, paneUsage } = require('./server');
 
 const GROUP_ORDER = ['isolated', 'A', 'B', 'C', 'D'];
 const RGB = {
@@ -16,6 +17,9 @@ const RGB = {
   violet: '192;132;252',
   coral: '251;113;133',
   muted: '142;146;159',
+  red: '239;68;68',
+  white: '226;232;240',
+  orange: '249;115;22',
   border: '52;56;68',
   focus: '203;213;225',
   bgCard: '23;26;33',
@@ -34,8 +38,21 @@ const trunc = (s, n) => {
 
 const xterms = new Map(); // id -> Terminal
 let focusedId = null;
+let gridPage = 0; // grid shows PANES_PER_PAGE panes at a time; page follows focus
+const PANES_PER_PAGE = 4;
+function setFocused(id) {
+  focusedId = id;
+  if (id) {
+    const idx = Array.from(panes.keys()).indexOf(id);
+    if (idx >= 0) gridPage = Math.floor(idx / PANES_PER_PAGE);
+  }
+}
 let promptMode = null; // { kind: 'role'|'send', buffer: '', targetId }
-let pendingRestore = null;
+let pendingRestores = null; // [{ workspace, savedAt, panes }] saved sessions offered at startup
+let sessionPickIndex = 0;   // picker cursor: 0 = '+ New session', 1..n = saved sessions
+let sessionSearch = '';     // picker search filter
+let sessionDeleteWs = null; // { ws, at } — workspace awaiting delete confirmation (y/n)
+let lastPickerRect = null;  // last painted picker rect, erased when it moves/closes
 let statusBanner = '';
 let prefixArmed = false; // Ctrl+B pressed, waiting for the command key
 let showHelp = false;
@@ -67,7 +84,7 @@ function lerpRgb(c1, c2, t) {
 }
 
 function syncPulseTimer() {
-  const active = Array.from(panes.values()).some(p => p.done);
+  const active = Array.from(panes.values()).some(p => p.done || p.attention || p.status === 'Waiting');
   if (active && !pulseTimer) {
     pulseTimer = setInterval(() => {
       if (renderTimer) {
@@ -111,13 +128,15 @@ events.on('state', () => {
   }
   if (!focusedId || !panes.has(focusedId)) {
     const first = panes.keys().next();
-    focusedId = first.done ? null : first.value;
+    setFocused(first.done ? null : first.value);
   }
   scheduleRender();
 });
 
 function computeGridLayout(paneList, x0, y0, totalW, totalH) {
-  const visible = paneList.slice(0, 4);
+  const maxPage = Math.max(0, Math.ceil(paneList.length / PANES_PER_PAGE) - 1);
+  if (gridPage > maxPage) gridPage = maxPage;
+  const visible = paneList.slice(gridPage * PANES_PER_PAGE, gridPage * PANES_PER_PAGE + PANES_PER_PAGE);
   const n = visible.length;
   if (n === 0) return [];
   if (n === 1) return [{ pane: visible[0], r: y0, c: x0, w: totalW, h: totalH }];
@@ -210,6 +229,60 @@ function scheduleRender() {
   }, 16);
 }
 
+function sessionPickerPanel(cols) {
+  const vlen = (l) => l.replace(/\x1b\[[0-9;]*m/g, '').length;
+  const pad = (l, n) => l + ' '.repeat(Math.max(0, n - vlen(l)));
+  const age = (ts) => {
+    const m = Math.max(0, Math.round((Date.now() - ts) / 60000));
+    return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+  };
+  const q = sessionSearch.toLowerCase();
+  const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
+  const openByWs = new Map(listRunningInstances().map(i => [i.workspace, i.port]));
+  const items = [{ text: '+ New session', sel: sessionPickIndex === 0 }];
+  filtered.forEach((s, i) => {
+    const counts = {};
+    for (const p of s.panes) counts[p.agent || 'shell'] = (counts[p.agent || 'shell'] || 0) + 1;
+    const agents = Object.entries(counts).map(([a, c]) => c > 1 ? `${a}x${c}` : a).join(' ').slice(0, 10).padEnd(10);
+    const cur = s.workspace === process.cwd() ? '*' : ' ';
+    const name = (path.basename(s.workspace) || s.workspace).slice(0, 15).padEnd(15);
+    const ageStr = age(s.savedAt).padStart(4);
+    const openTag = openByWs.has(s.workspace) ? fg(RGB.green, '· open')
+      : s.panes.some(p => p.sessionId && devinSessionLockPid(p.sessionId)) ? fg(RGB.coral, '· busy') : '';
+    items.push({ text: `${cur} ${name} ${String(s.panes.length).padStart(2)}p ${agents} ${ageStr} ${openTag}`, sel: sessionPickIndex === i + 1, s });
+  });
+  const selSess = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
+  const home = process.env.HOME || '';
+  const openPort = selSess ? openByWs.get(selSess.workspace) : null;
+  const detail = selSess
+    ? [selSess.workspace.replace(home, '~'), selSess.panes.map(p => p.role).slice(0, 4).join(' · ')]
+        .concat(openPort ? [`already open on :${openPort} — switch to its tab instead?`] : [])
+    : ['Start with a fresh Main Agent pane'];
+  const footer = sessionDeleteWs
+    ? `Delete '${path.basename(sessionDeleteWs.ws) || sessionDeleteWs.ws}'? [y] yes · [n/esc] cancel`
+    : '↑↓ select · ⏎ resume · ^D del · esc new';
+  const innerW = Math.min(
+    Math.max(38, ...items.map(i => vlen(i.text) + 4), ...detail.map(d => Math.min(d.length + 2, 40)), footer.length + 2),
+    Math.max(28, cols - 6)
+  );
+  const b = (s) => fg(RGB.border, s);
+  const body = (content) => b('│') + pad(' ' + content, innerW) + b('│');
+  const titleTxt = ` Saved sessions (${pendingRestores.length}) `;
+  const lines = [b('╭─') + fg(RGB.focus, bold(titleTxt)) + b('─'.repeat(Math.max(0, innerW - 1 - titleTxt.length))) + b('╮')];
+  lines.push(body(fg(RGB.muted, '/' + (sessionSearch || 'search'))));
+  lines.push(body(''));
+  for (const it of items) {
+    lines.push(it.sel
+      ? b('│') + bg(RGB.bgActive, bold(pad(' > ' + it.text, innerW))) + b('│')
+      : body('  ' + it.text));
+  }
+  lines.push(body(''));
+  for (const d of detail) lines.push(body(fg(RGB.muted, trunc(d, innerW - 2))));
+  lines.push(body(sessionDeleteWs ? fg(RGB.coral, bold(footer)) : fg(RGB.muted, footer)));
+  lines.push(b('╰' + '─'.repeat(innerW) + '╯'));
+  return { lines, w: innerW + 2, h: lines.length };
+}
+
 function render() {
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 32;
@@ -224,17 +297,37 @@ function render() {
   syncPulseTimer();
   const pulseT = (Math.sin(Date.now() / 240) + 1) / 2;
   const donePulseRgb = lerpRgb([14, 54, 38], [74, 255, 178], pulseT);
+  const waitPulseRgb = lerpRgb([17, 30, 58], [96, 165, 250], pulseT);
   const doneCardBg = lerpRgb([23, 26, 33], [18, 60, 42], pulseT);
   const doneBorderBg = lerpRgb([17, 19, 24], [14, 48, 34], pulseT);
   const waitingCount = paneList.filter(p => p.attention).length;
   const doneCount = paneList.filter(p => p.done).length;
+  const alertCount = paneList.filter(p => p.status === 'Cancelled' || p.status === 'Background').length;
+  const runningCount = paneList.filter(p => p.status === 'Running').length;
 
   let out = '\x1b[?25l'; // hide cursor during paint
 
+  // Erase the previous session-picker rect first if it moved or was dismissed,
+  // so panes/sidebar painted later this frame cover it cleanly
+  const picker = pendingRestores ? sessionPickerPanel(cols) : null;
+  const pickerRect = picker ? { r0: 2, c0: Math.max(1, cols - picker.w - 3), w: picker.w, h: picker.h } : null;
+  if (lastPickerRect && (!pickerRect || pickerRect.c0 !== lastPickerRect.c0 || pickerRect.w !== lastPickerRect.w || pickerRect.h !== lastPickerRect.h)) {
+    for (let r = lastPickerRect.r0; r < lastPickerRect.r0 + lastPickerRect.h; r++) {
+      out += moveTo(r, lastPickerRect.c0) + ' '.repeat(lastPickerRect.w);
+    }
+  }
+
   // 1. Topbar (Row 1)
-  const alertTxt = (waitingCount > 0 ? bg(RGB.blue, bold(` ${waitingCount} waiting `)) + ' ' : '') +
-                   (doneCount > 0 ? bg(RGB.green, bold(` ${doneCount} done `)) + ' ' : '');
-  const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}`;
+  const badge = (rgb, s) => bg(rgb, fg('17;19;24', bold(s)));
+  const alertTxt = (waitingCount > 0 ? badge(RGB.blue, ` ${waitingCount} waiting `) + ' ' : '') +
+                   (doneCount > 0 ? badge(RGB.green, ` ${doneCount} done `) + ' ' : '') +
+                   (alertCount > 0 ? badge(RGB.red, ` ${alertCount} attn `) + ' ' : '') +
+                   (runningCount > 0 ? fg(RGB.muted, ` ${runningCount} running `) : '');
+  // computeGridLayout clamps gridPage too, but pageTxt renders first — clamp here
+  // so the indicator never shows a stale page the frame a pane closes.
+  const effPage = Math.min(gridPage, Math.max(0, Math.ceil(paneList.length / PANES_PER_PAGE) - 1));
+  const pageTxt = paneList.length > PANES_PER_PAGE ? fg(RGB.muted, `· ${effPage + 1}/${Math.ceil(paneList.length / PANES_PER_PAGE)} `) : '';
+  const topLeft = ` ${bold('/deck')} ${alertTxt}${fg(RGB.muted, '[Ctrl+B]+key · Ctrl+B ? for all keys')}${pageTxt}`;
   out += moveTo(1, 1) + bg(RGB.bgTop, trunc(topLeft, cols + 40));
 
   // 2. Sidebar (Cols 1..sidebarW, Rows 2..rows-1)
@@ -245,14 +338,23 @@ function render() {
     const gMeta = GROUPS[p.group] || GROUPS.isolated;
     const gColor = RGB[p.group] || RGB.isolated;
     const isFocus = p.id === focusedId;
-    const cardBg = p.done ? doneCardBg : isFocus ? RGB.bgActive : RGB.bgCard;
-    const highlightColor = p.done ? donePulseRgb : p.attention ? RGB.blue : null;
-    const bar = highlightColor ? fg(highlightColor, '┃') : fg(gColor, '┃');
-    const titleStr = `[${p.num}] ${p.role}`;
+    const st0 = p.status;
+    const cardBg = p.done ? doneCardBg
+      : st0 === 'Waiting' ? '18;26;44'
+      : (st0 === 'Cancelled' || st0 === 'Background') ? '44;20;22'
+      : (st0 === 'Ready' || st0 === 'Stopped') ? '26;28;34'
+      : isFocus ? RGB.bgActive : RGB.bgCard;
+    const highlightColor = p.done ? donePulseRgb
+      : st0 === 'Cancelled' || st0 === 'Background' ? RGB.red
+      : st0 === 'Ready' || st0 === 'Stopped' ? RGB.white
+      : (st0 === 'Waiting' || p.attention) ? waitPulseRgb
+      : null;
+    const bar = highlightColor ? fg(highlightColor, '┃') : (isFocus ? fg(RGB.focus, '┃') : fg(gColor, '┃'));
+    const titleStr = `${isFocus ? '▸ ' : ''}[${p.num}] ${p.role}`;
     const pillText = ` ${gMeta.label} `;
     const pill = bg(gColor, pillText);
     const innerW = sidebarW - 2;
-    const padTitle = Math.max(1, innerW - gMeta.label.length - 3);
+    const padTitle = Math.max(1, innerW - gMeta.label.length - 2); // title + pill (" x ") must fill innerW or the right border shifts left
     const pillColStart = 2 + padTitle;
     const pillColEnd = pillColStart + pillText.length - 1;
 
@@ -260,7 +362,8 @@ function render() {
     const subTxt = p.subagents && p.subagents.length ? `↳ ${p.subagents.join(', ')}` : (p.lastLine || 'Ready');
     out += moveTo(sRow + 1, 1) + bar + bg(cardBg, fg(highlightColor || RGB.muted, trunc(subTxt, innerW))) + fg(RGB.border, '│');
     const qTxt = p.queue && p.queue.length ? ` · ${p.queue.length} queued` : '';
-    const metaTxt = `${p.status}${p.remoteControl ? '·RC' : ''}${qTxt} ${p.branch ? '· ' + p.branch : ''}`;
+    const stLabel = p.status === 'Ready' ? '' : p.status;
+    const metaTxt = (`${stLabel}${p.remoteControl ? '·RC' : ''}${qTxt}${stLabel || p.remoteControl || qTxt ? ' ' : ''}${p.branch ? '· ' + p.branch : ''}`).trim();
     out += moveTo(sRow + 2, 1) + bar + bg(cardBg, fg(RGB.muted, trunc(metaTxt, innerW))) + fg(RGB.border, '│');
     out += moveTo(sRow + 3, 1) + fg(highlightColor || RGB.border, '─'.repeat(sidebarW - 1) + '┤');
 
@@ -284,7 +387,7 @@ function render() {
         const eta = formatResetEta(pool.resetTime);
         const isWeekly = pool.resetTime && (Date.parse(pool.resetTime) - Date.now()) > 24 * 3600000;
         const shortPool = pool.label.replace('Gemini 4 / Flash', 'Gemini').replace('Claude / GPT', 'Claude/GPT');
-        const scopeLabel = isWeekly ? `Wk · ${shortPool}` : `5h · ${shortPool}`;
+        const scopeLabel = `${pool.scope || (isWeekly ? 'Wk' : '5h')} · ${shortPool}`;
         const nameW = Math.max(4, sidebarW - 4 - rightTxt.length - 1);
         const nameStr = trunc(scopeLabel, nameW);
         const padMid = ' '.repeat(Math.max(1, (sidebarW - 4) - nameStr.length - rightTxt.length));
@@ -297,6 +400,26 @@ function render() {
         out += moveTo(sRow, 1) + fg(RGB.muted, trunc(` Credits: ${quota.promptCredits}P · ${quota.flowCredits ?? 0}F`, sidebarW - 1)) + fg(RGB.border, '│');
         sRow++;
       }
+      if (sRow < rows) {
+        out += moveTo(sRow, 1) + fg(RGB.border, '─'.repeat(sidebarW - 1) + '┤');
+        sRow++;
+      }
+    }
+  }
+  // Session tokens summed per agent — the usage readout lives down here with the
+  // quota block instead of tagging each card.
+  if (sRow + 1 < rows) {
+    const agentTotals = new Map();
+    for (const p of panes.values()) {
+      const u = paneUsage(p);
+      if (u && (u.in || u.out) && p.agent) {
+        agentTotals.set(p.agent, (agentTotals.get(p.agent) || 0) + u.in + u.out);
+      }
+    }
+    if (agentTotals.size) {
+      const txt = Array.from(agentTotals, ([a, t]) => `${a} ${formatCompactTokens(t)}`).join(' · ');
+      out += moveTo(sRow, 1) + fg(RGB.muted, trunc(` Session usage · ${txt} tok`, sidebarW - 1)) + fg(RGB.border, '│');
+      sRow++;
       if (sRow < rows) {
         out += moveTo(sRow, 1) + fg(RGB.border, '─'.repeat(sidebarW - 1) + '┤');
         sRow++;
@@ -344,25 +467,34 @@ function render() {
     }
 
     const isFocus = pane.id === focusedId;
-    const borderRgb = pane.done ? donePulseRgb : pane.attention ? RGB.blue : isFocus ? RGB.focus : RGB.border;
+    const st = pane.status;
+    const borderRgb = pane.done ? donePulseRgb
+      : (st === 'Cancelled' || st === 'Background') ? RGB.red
+      : (st === 'Ready' || st === 'Stopped') ? RGB.white
+      : (st === 'Waiting' || pane.attention) ? waitPulseRgb
+      : isFocus ? RGB.focus : RGB.border;
     const paintBorder = (s) => pane.done ? bg(doneBorderBg, fg(borderRgb, s)) : fg(borderRgb, s);
-    const ch = pane.done
-      ? { tl: '┏', tr: '┓', bl: '┗', br: '┛', h: '━', v: '┃' }
-      : { tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│' };
+    const ch = isFocus
+      ? { tl: '╔', tr: '╗', bl: '╚', br: '╝', h: '═', v: '║' }
+      : { tl: '┏', tr: '┓', bl: '┗', br: '┛', h: '━', v: '┃' };
     const gColor = RGB[pane.group] || RGB.isolated;
     const gLabel = (GROUPS[pane.group] || GROUPS.isolated).label;
     const isScrolled = term.buffer.active.viewportY < term.buffer.active.baseY;
 
     const hdrPrefix = ` [${pane.num}] ${pane.role} `;
     const hdrGroup = `(${gLabel})`;
-    const doneTag = pane.done ? ' [DONE]' : '';
-    const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${pane.agent ? ` [${pane.agent}]` : ''}${doneTag}${isScrolled ? ' [HISTORY]' : ''} `;
+    const stTag = pane.done ? '[DONE]'
+      : st === 'Waiting' ? '[WAITING]'
+      : st === 'Cancelled' ? '[CANCELLED]'
+      : st === 'Background' ? '[BACKGROUND]'
+      : st === 'Stopped' ? '[STOPPED]' : '';
+    const hdrTxt = `${hdrPrefix}${hdrGroup}${pane.remoteControl ? ' [RC]' : ''}${pane.agent ? ` [${pane.agent}]` : ''}${stTag ? ' ' + stTag : ''}${isScrolled ? ' [HISTORY]' : ''} `;
     const topLine = ch.tl + hdrTxt.slice(0, innerW).padEnd(innerW, ch.h) + ch.tr;
     const restoreBorder = pane.done ? `\x1b[48;2;${doneBorderBg}m\x1b[38;2;${borderRgb}m` : `\x1b[38;2;${borderRgb}m`;
     let paintedTop = paintBorder(topLine)
       .replace(hdrGroup, fg(gColor, hdrGroup) + restoreBorder);
-    if (doneTag) {
-      paintedTop = paintedTop.replace(doneTag, bg(donePulseRgb, bold(' DONE ')) + restoreBorder);
+    if (stTag) {
+      paintedTop = paintedTop.replace(stTag, bg(borderRgb, fg('17;19;24', bold(stTag))) + restoreBorder);
     }
     out += moveTo(r, c) + paintedTop;
 
@@ -385,11 +517,12 @@ function render() {
   // 4. Bottom Status / Prompt Bar (Row rows)
   let bottomTxt = statusBanner || ' Isolated by default · Click or Tab to switch focus · Ctrl+B ? for all keys';
   if (prefixArmed) {
-    bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · q quit · ? help';
+    bottomTxt = ' PREFIX ▸ t term · d devin · v devin-cloud · a agy · r agy-RC · c claude · o opencode · g group · n rename · x close · 1-9 jump · [ ] page · q quit · ? help';
   }
-  if (pendingRestore) {
-    const names = pendingRestore.panes.map(p => p.role).slice(0, 4).join(', ');
-    bottomTxt = ` Restore previous session (${pendingRestore.panes.length} panes: ${names})? [S] Yes, restore  [N] No`;
+  if (pendingRestores) {
+    bottomTxt = sessionDeleteWs
+      ? ` Delete '${path.basename(sessionDeleteWs.ws) || sessionDeleteWs.ws}'? [y] confirm · [n/esc] cancel`
+      : ` Saved sessions (${pendingRestores.length}) — ↑↓ select · ⏎ resume · ^D del · esc new`;
   } else if (promptMode) {
     const label = promptMode.kind === 'role' ? 'New role: ' : 'Send to peer (role:message): ';
     bottomTxt = ' ' + bold(label) + promptMode.buffer;
@@ -401,7 +534,8 @@ function render() {
       '   t +terminal   d +devin    v +devin --cloud',
       '   a +agy        r +agy-RC   c +claude   o +opencode',
       '   g cycle group   n rename   x close pane',
-      '   1-9 jump to pane   q save & quit   ? this help',
+      '   1-9 jump to pane   [ ] flip page (panes beyond 4)',
+      '   q save & quit   ? this help',
       '',
       ' Ctrl+B Ctrl+B  sends a literal ^B to the pane',
       ' Tab / Shift+Tab  switch pane · wheel scroll · Ctrl+Q quit'
@@ -416,7 +550,13 @@ function render() {
     });
     out += moveTo(r0 + h - 1, c0) + bg(RGB.bgTop, ' '.repeat(w));
   }
-  out += moveTo(rows, 1) + (pendingRestore ? bg(RGB.blue, bold(trunc(bottomTxt, cols))) : bg(RGB.bgTop, trunc(bottomTxt, cols)));
+  if (picker && pickerRect) {
+    picker.lines.forEach((l, i) => {
+      out += moveTo(pickerRect.r0 + i, pickerRect.c0) + l;
+    });
+  }
+  lastPickerRect = pickerRect;
+  out += moveTo(rows, 1) + (pendingRestores ? bg(RGB.blue, bold(trunc(bottomTxt, cols))) : bg(RGB.bgTop, trunc(bottomTxt, cols)));
 
   if (promptMode) {
     const pLen = (promptMode.kind === 'role' ? 11 : 29) + promptMode.buffer.length;
@@ -477,7 +617,7 @@ function handleMouse(str) {
           const targetBox = col >= lastLayout.gridX && lastGridBoxes.find(b => col >= b.c && col < b.c + b.w && row >= b.r && row < b.r + b.h);
           const targetId = targetCard ? targetCard.id : (targetBox ? targetBox.id : null);
           if (targetId && targetId !== dragState.paneId && swapPanes(dragState.paneId, targetId)) {
-            focusedId = dragState.paneId;
+            setFocused(dragState.paneId);
             statusBanner = ' Pane reordered';
             scheduleRender();
           }
@@ -510,7 +650,7 @@ function handleMouse(str) {
 
     for (const card of lastSidebarCards) {
       if (row >= card.rStart && row <= card.rEnd && col < lastLayout.sidebarW) {
-        focusedId = card.id;
+        setFocused(card.id);
         dragState = { kind: 'move-pane', paneId: card.id, startCol: col, startRow: row, moved: false };
         const p = panes.get(focusedId);
         if (p) {
@@ -528,7 +668,7 @@ function handleMouse(str) {
     }
     for (const box of lastGridBoxes) {
       if (col >= box.c && col < box.c + box.w && row >= box.r && row < box.r + box.h) {
-        focusedId = box.id;
+        setFocused(box.id);
         if (row === box.r && !(col >= box.hdrGroupStart && col <= box.hdrGroupEnd)) {
           dragState = { kind: 'move-pane', paneId: box.id, startCol: col, startRow: row, moved: false };
         }
@@ -588,11 +728,11 @@ function handleKeyInput(buf) {
     const bits = mods - 1;
     const p = panes.get(focusedId);
     const deckOwned = code === 9 || ((bits & 4) && (code === 113 || code === 98)); // Tab-mods, Ctrl+Q, Ctrl+B stay deck keys
-    const deckCtx = promptMode || pendingRestore || showHelp; // deck's own prompts always take legacy bytes
+    const deckCtx = promptMode || pendingRestores || showHelp; // deck's own prompts always take legacy bytes
     if (p && p.kittyKeys && !deckOwned && !deckCtx) {
       str = km[0]; // app speaks kitty protocol (e.g. claude) — pass the raw CSI-u event
     } else if (p && p.modifyOtherKeys && (bits & 1) && !deckOwned && !deckCtx) {
-      str = `\x1b[27;${mods};${code}~`; // xterm modifyOtherKeys (e.g. opencode) — e.g. Shift+Enter = CSI 27;2;13~
+      str = `\x1b[27;${mods};${code}~`; // xterm modifyOtherKeys (opencode) — Shift+Enter = CSI 27;2;13~
     } else {
       const legacy = kittyToLegacy(code, bits);
       if (legacy === null) return;
@@ -609,24 +749,68 @@ function handleKeyInput(buf) {
     return;
   }
 
-  // Restore previous session prompt ([S] / [N])
-  if (pendingRestore) {
-    if (/^[sy\r\n]$/i.test(str)) {
-      const count = restorePreviousSession(pendingRestore);
-      pendingRestore = null;
-      statusBanner = ` Previous session restored (${count} panes).`;
-      scheduleRender();
-      return;
-    }
-    if (/^[n\x1b]$/i.test(str)) {
-      pendingRestore = null;
+  // Saved-session picker (devin-style): ↑↓ navigate, ⏎ resume, type to filter, esc = new session
+  if (pendingRestores) {
+    // The registry can change under us (other deck instances, deletions) —
+    // re-read from disk on every key so the list is never stale.
+    pendingRestores = listSavedSessions();
+    const pickNew = () => {
+      pendingRestores = null;
+      sessionPickIndex = 0;
+      sessionSearch = '';
+      sessionDeleteWs = null;
       if (panes.size === 0) {
         createPane({ role: 'Main Agent', cwd: process.cwd(), group: 'isolated', agent: 'agy' });
       }
       statusBanner = ' Fresh session started with agy.';
       scheduleRender();
+    };
+    const restore = (s) => {
+      const count = restorePreviousSession({ savedAt: s.savedAt, panes: s.panes });
+      const busy = s.panes.filter(p => p.sessionId && devinSessionLockPid(p.sessionId)).length;
+      pendingRestores = null;
+      sessionPickIndex = 0;
+      sessionSearch = '';
+      sessionDeleteWs = null;
+      statusBanner = ` Session restored: ${s.workspace} (${count} panes).` +
+        (busy ? ` Heads up: ${busy} devin session(s) still running elsewhere may refuse to resume.` : '');
+      scheduleRender();
+    };
+    if (!pendingRestores.length) { pickNew(); return; }
+    const q = sessionSearch.toLowerCase();
+    const filtered = pendingRestores.filter(s => !q || s.workspace.toLowerCase().includes(q)).slice(0, 8);
+    const total = filtered.length + 1; // row 0 = '+ New session'
+    if (sessionPickIndex >= total) sessionPickIndex = 0;
+    if (sessionDeleteWs) { // delete confirmation armed: [y] deletes, anything else cancels
+      const armed = sessionDeleteWs;
+      // Swallow keys that rode in the same input batch as the ^D that armed this —
+      // without the window a fast typist confirms without ever seeing the prompt.
+      if (Date.now() - armed.at < 150) { scheduleRender(); return; }
+      sessionDeleteWs = null;
+      if (str === 'y' || str === 'Y') {
+        deleteSavedSession(armed.ws);
+        pendingRestores = listSavedSessions();
+        sessionPickIndex = 0;
+        statusBanner = ` Session deleted: ${armed.ws}`;
+        if (!pendingRestores.length) { pickNew(); return; }
+      }
+      scheduleRender();
       return;
     }
+    if (/^\x1b\[(?:1;\d+)?A$/.test(str)) { sessionPickIndex = (sessionPickIndex + total - 1) % total; scheduleRender(); return; }
+    if (/^\x1b\[(?:1;\d+)?B$/.test(str)) { sessionPickIndex = (sessionPickIndex + 1) % total; scheduleRender(); return; }
+    if (str === '\r' || str === '\n') {
+      if (sessionPickIndex === 0) pickNew(); else restore(filtered[sessionPickIndex - 1]);
+      return;
+    }
+    if (str === '\x1b') { pickNew(); return; }
+    if (str === '\x04' || str === '\x1b[3~') { // Ctrl+D / Del — ask before deleting
+      const s = sessionPickIndex > 0 ? filtered[sessionPickIndex - 1] : null;
+      if (s) { sessionDeleteWs = { ws: s.workspace, at: Date.now() }; scheduleRender(); }
+      return;
+    }
+    if (str === '\x7f' || str === '\b') { sessionSearch = sessionSearch.slice(0, -1); sessionPickIndex = 0; scheduleRender(); return; }
+    if (/^[ -~]+$/.test(str)) { sessionSearch += str; sessionPickIndex = 0; scheduleRender(); return; }
     return;
   }
 
@@ -666,7 +850,7 @@ function handleKeyInput(buf) {
     prefixArmed = false;
     const spawn = (role, opts = {}) => {
       const p = createPane({ role, cwd: process.cwd(), group: 'isolated', ...opts });
-      focusedId = p.id;
+      setFocused(p.id);
     };
     const focused = panes.get(focusedId);
     switch (str) {
@@ -692,10 +876,17 @@ function handleKeyInput(buf) {
         break;
       case 'q': cleanupAndExit(); return;
       case '?': case 'h': showHelp = true; break;
+      case '[': case ']': { // flip to previous / next grid page (focus its first pane)
+        const ids = Array.from(panes.keys());
+        const maxPage = Math.max(0, Math.ceil(ids.length / PANES_PER_PAGE) - 1);
+        const target = ids[Math.min(maxPage, Math.max(0, gridPage + (str === ']' ? 1 : -1))) * PANES_PER_PAGE];
+        if (target !== undefined) setFocused(target);
+        break;
+      }
       case '\x02': if (focused) focused.write('\x02'); return; // Ctrl+B Ctrl+B sends a literal ^B
       default: {
         const jump = Array.from(panes.values()).find(pp => pp.num === Number(str));
-        if (jump) { focusedId = jump.id; jump.clearAlerts(); }
+        if (jump) { setFocused(jump.id); jump.clearAlerts(); }
         else if (str !== '\x1b') statusBanner = ' Unknown prefix command (Ctrl+B ? for help)';
         break;
       }
@@ -708,7 +899,7 @@ function handleKeyInput(buf) {
     const keys = Array.from(panes.keys());
     if (keys.length > 1) {
       const step = str === '\x1b[Z' ? -1 : 1;
-      focusedId = keys[(keys.indexOf(focusedId) + step + keys.length) % keys.length];
+      setFocused(keys[(keys.indexOf(focusedId) + step + keys.length) % keys.length]);
       const p = panes.get(focusedId);
       if (p) p.clearAlerts();
       scheduleRender();
@@ -735,17 +926,21 @@ function handleKeyInput(buf) {
 
 function cleanupAndExit() {
   saveSessionState();
+  unregisterInstance();
   process.stdout.write('\x1b[<u\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l');
   for (const p of panes.values()) p.kill();
   process.exit(0);
 }
 
 async function main() {
-  pendingRestore = loadPreviousSession();
-  await startServer(undefined, { noDefaultPane: Boolean(pendingRestore) });
-  if (pendingRestore) {
-    const names = pendingRestore.panes.map(p => p.role).slice(0, 3).join(', ');
-    notifyDesktop('/deck · Previous session found', `Restore ${pendingRestore.panes.length} panes (${names})? Press [S] in /deck.`);
+  const saved = listSavedSessions();
+  pendingRestores = saved.length ? saved : null;
+  await startServer(undefined, { noDefaultPane: Boolean(pendingRestores) });
+  registerInstance();
+  if (pendingRestores) {
+    const s = pendingRestores[0];
+    const names = s.panes.map(p => p.role).slice(0, 3).join(', ');
+    notifyDesktop('/deck · Saved sessions found', `${saved.length} workspace session(s) — latest: ${path.basename(s.workspace) || s.workspace} (${s.panes.length} panes: ${names}). Pick in /deck.`);
   }
   setInterval(saveSessionState, 15000).unref();
   setInterval(scheduleRender, 5000).unref();
@@ -763,6 +958,7 @@ async function main() {
   process.on('SIGHUP', cleanupAndExit);
   process.on('SIGTERM', cleanupAndExit);
   process.on('exit', saveSessionState);
+  process.on('exit', unregisterInstance);
   render();
 }
 

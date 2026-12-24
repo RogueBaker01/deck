@@ -1,4 +1,5 @@
 node_modules/
 .deck-state.json
+.deck-instances.json
 .deck-quota.json
 *.log
