@@ -494,10 +494,10 @@
       return String(num);
     }
 
-    // Agent panes show session tokens (⚡in+out); plain shells show bytes written.
+    // Agent panes show session tokens (in+out); plain shells show bytes written.
     function usageTag(p) {
       const u = p.usage;
-      if (u && (u.in || u.out)) return `⚡${fmtCompact(u.in + u.out)}`;
+      if (u && (u.in || u.out)) return `${fmtCompact(u.in + u.out)} tok`;
       if (p.agent === 'shell' && p.outputBytes) return `${fmtCompact(p.outputBytes)}B`;
       return '';
     }

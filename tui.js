@@ -36,10 +36,10 @@ const trunc = (s, n) => {
   return str.length > n ? str.slice(0, Math.max(0, n - 1)) + '…' : str.padEnd(n, ' ');
 };
 
-// Agent panes show session tokens (⚡in+out); plain shells show bytes written.
+// Agent panes show session tokens (in+out); plain shells show bytes written.
 function usageTag(p) {
   const u = paneUsage(p);
-  if (u && (u.in || u.out)) return `⚡${formatCompactTokens(u.in + u.out)}`;
+  if (u && (u.in || u.out)) return `${formatCompactTokens(u.in + u.out)} tok`;
   if (!p.agent && p.outputBytes) return `${formatCompactTokens(p.outputBytes)}B`;
   return '';
 }
